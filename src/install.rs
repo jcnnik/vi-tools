@@ -118,6 +118,25 @@ pub fn find_root(args: &[String]) -> Option<PathBuf> {
     candidates.into_iter().find(|d| is_larp_folder(d))
 }
 
+/// The HTTP client for every download: Mozilla's root certificates and the system's together, so
+/// it works on a fresh Windows (which loads some roots only on demand) and behind a proxy or an
+/// antivirus that inspects TLS (whose root is only in the system store).
+pub fn agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    // ring, as ureq itself uses; aws-lc-rs would need a C toolchain to build.
+    #[allow(deprecated)]
+    AGENT.get_or_init(|| {
+        let mut roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default TLS versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        ureq::AgentBuilder::new().tls_config(std::sync::Arc::new(tls)).build()
+    })
+}
+
 pub fn fetch_releases() -> R<Vec<Release>> {
     // Debug builds only: releases from a file, to try the window without GitHub.
     #[cfg(debug_assertions)]
@@ -128,7 +147,7 @@ pub fn fetch_releases() -> R<Vec<Release>> {
     for page in 1.. {
         let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=100&page={page}");
         let v: Vec<Release> =
-            ureq::get(&url).set("User-Agent", UA).set("Accept", "application/vnd.github+json").call()?.into_json()?;
+            agent().get(&url).set("User-Agent", UA).set("Accept", "application/vnd.github+json").call()?.into_json()?;
         let n = v.len();
         all.extend(v);
         if n < 100 {
@@ -157,7 +176,7 @@ pub fn fetch(url: &str, dest: &Path, want: Option<&str>, size: u64, label: &str,
         return Ok(());
     }
     let tmp = dest.with_extension("part");
-    let resp = ureq::get(url).set("User-Agent", UA).call()?;
+    let resp = agent().get(url).set("User-Agent", UA).call()?;
     let total = resp.header("Content-Length").and_then(|s| s.parse().ok()).unwrap_or(size);
     let mut reader = resp.into_reader();
     let mut out = File::create(&tmp)?;

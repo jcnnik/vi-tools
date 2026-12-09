@@ -6,6 +6,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod fgfix;
+mod framegen;
 mod gpu;
 mod gui;
 mod install;

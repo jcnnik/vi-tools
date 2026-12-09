@@ -12,7 +12,13 @@ It is a single Windows executable with nothing else to install. VI Tools is not 
 
 - **Releases.** Lists the LarpCity releases for your card (NVIDIA, AMD, Intel Arc), shows which one is installed and installs the update or full package. Saves, cache, settings and `user.ps1` are never touched. Every replaced file goes to `.larp-updater\backup`, and scripts you edited are merged with the new version. Downloads are checked against the SHA-256 GitHub publishes.
 - **NVIDIA profile.** Reads and sets the driver's shader heap for `larp.exe` (setting `0x001ABC0F`, 1024 or 2048 MiB), which prevents the `0x887A0005` crash. It works the same way as `larp.exe nv-profile`, in the profile `Larp (shader heap)`. G-SYNC for `larp.exe` can be turned off and back on. Writing needs administrator rights, and Windows asks once per change.
-- **Frame generation.** Shows which backend larp will use and where that comes from (`user.ps1`, `user.env`, `bin\launch.ps1` or the F10 menu). Switching to Streamline downloads NVIDIA's Streamline SDK 2.14.16 if needed, checks it against a pinned SHA-256 and copies only the five `sl.*` DLLs into `bin\streamline` (see [larpcity/larp#3757](https://github.com/larpcity/larp/issues/3757)).
+- **Frame generation for your card.** Detects the card and sets up what LarpCity's `FRAME-GENERATION.md` describes for it:
+  - RTX 50: DLSS frame generation 2x to 6x as it is.
+  - RTX 40: larp's built-in MFG Unlocker (`LARP_MFG_UNLOCKER=1`) for 3x to 6x, after checking that `bin\dlss` has DLSS-G 310.1 or newer.
+  - RTX 20/30: downloads [OptiScaler](https://github.com/optiscaler/OptiScaler) 0.9.5, [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) 1.7.3 and NVIDIA Streamline 2.14.16 from their GitHub releases, each checked against a pinned SHA-256, installs only the files larp needs (OptiScaler as `dxgi.dll`, MFG Unlocker as `winmm.dll`), sets OptiScaler.ini to DLSS-G in and XeFG out, and sets `LARP_MFG_UNLOCKER` and `LARP_FG_BACKEND`. Replaced files are backed up, and Remove takes it all away again.
+  - GTX, AMD and Intel: larp's MVFG or FSR frame generation.
+  - In every case the F10 values (upscaler, frame generator, multiplier, Reflex) are written to larp's `settings.ini`, so the game starts set up.
+- **Pacing backend.** On RTX 40 and 50, switches DLSS frame generation between larp's own NGX path and NVIDIA Streamline (see [larpcity/larp#3757](https://github.com/larpcity/larp/issues/3757)) and shows where the setting comes from (`user.ps1`, `user.env`, `bin\launch.ps1` or the F10 menu).
 - **Old and new layout.** From LarpCity v1.3.1 on, your own launch lines belong in `Larp\user.ps1`. When you update from an older version, VI Tools moves your own `LARP_*` lines from `bin\launch.ps1` into `user.ps1`.
 - **Checks itself.** Everything is read again at start, after each action and when you come back to the window.
 - **Updates itself.** On start, VI Tools asks the GitHub API for its own latest release and offers to install it, with the changelog. The download is verified against GitHub's SHA-256 before it replaces the running program.
@@ -24,7 +30,7 @@ It is a single Windows executable with nothing else to install. VI Tools is not 
 
 Windows SmartScreen may warn on the first start because the program is not signed: click "More info", then "Run anyway".
 
-VI Tools talks to `api.github.com` and downloads release files from GitHub. No other data is sent.
+VI Tools talks to `api.github.com` and downloads release files from GitHub (LarpCity, VI Tools itself, and for frame generation NVIDIA Streamline, OptiScaler and MFG Unlocker). No other data is sent. OptiScaler and MFG Unlocker are third-party tools under their own licences; MFG Unlocker's DLL is not signed.
 
 ## Building
 

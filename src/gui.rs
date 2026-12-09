@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use eframe::egui::{self, vec2, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText, Stroke};
 
-use crate::fgfix::{self, FgStatus, FileState, Launch, Source};
+use crate::fgfix::{self, FgStatus, FileState, Launch};
+use crate::framegen::{self, Gen, MfgStatus};
 use crate::gpu::{self, Adapter};
 use crate::install::{self, Gpu, Release};
 use crate::nv::{self, Change, Gsync};
@@ -281,6 +282,10 @@ enum Action {
     Nv(Change),
     FgApply,
     FgRevert,
+    SetGen(Gen),
+    SetMult(u8),
+    FgSetup,
+    FgRemove,
     SaveGameDir,
     PickGameDir,
     PickRoot,
@@ -325,6 +330,10 @@ struct App {
     nv: Option<Result<Option<nv::Status>, String>>,
     nv_mb: u32,
     fg: Option<FgStatus>,
+    mfg: Option<MfgStatus>,
+    gen_override: Option<Gen>,
+    mult: u8,
+    mult_chosen: bool,
     game: (String, bool),
     game_input: String,
     focused: bool,
@@ -376,6 +385,10 @@ impl App {
             nv: None,
             nv_mb,
             fg: None,
+            mfg: None,
+            gen_override: None,
+            mult: 2,
+            mult_chosen: false,
             game: (String::new(), false),
             game_input: String::new(),
             focused: true,
@@ -383,6 +396,14 @@ impl App {
             self_check: SelfCheck::Unknown,
         };
         update::remove_old_version();
+        // OptiScaler's dxgi.dll and MFG Unlocker's winmm.dll are proxies of system DLLs: next to this
+        // exe Windows would load them into VI Tools too (it imports dxgi.dll itself).
+        if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) {
+            if ["dxgi.dll", "winmm.dll"].iter().any(|d| dir.join(d).is_file()) {
+                app.log(Level::Error, format!("vi-tools.exe sits next to dxgi.dll or winmm.dll in {}. Move it to the Larp folder (next to bin), not into bin.", dir.display()));
+                app.log_open = true;
+            }
+        }
         // Debug builds skip it, so a dev build never replaces itself with a release.
         if !cfg!(debug_assertions) || std::env::var_os("VI_TOOLS_SELF_RELEASE").is_some() {
             app.check_self(false);
@@ -417,7 +438,10 @@ impl App {
         if self.has_nvidia() {
             self.w.spawn_quiet(|w| w.send(Event::Nv(nv::status())));
         }
+        let gen = self.gen();
+        let r2 = root.clone();
         self.w.spawn_quiet(move |w| w.send(Event::Fg(fgfix::status(&root))));
+        self.w.spawn_quiet(move |w| w.send(Event::Mfg(framegen::status(&r2, gen))));
     }
 
     fn check_self(&mut self, manual: bool) {
@@ -499,6 +523,17 @@ impl App {
                 },
                 Event::Nv(s) => self.nv = Some(s),
                 Event::Fg(s) => self.fg = Some(s),
+                Event::Mfg(m) => {
+                    // Start from what larp uses now, until the player picks a multiplier here.
+                    if !self.mult_chosen {
+                        if let Some(n) = m.needs.iter().find(|n| n.what == "F10 frame generation on").and_then(|n| n.detail.trim_end_matches('x').parse::<u8>().ok()) {
+                            if m.gen.multipliers().contains(&n) {
+                                self.mult = n;
+                            }
+                        }
+                    }
+                    self.mfg = Some(m);
+                }
                 Event::Done(label, r) => {
                     self.busy = None;
                     match r {
@@ -509,7 +544,7 @@ impl App {
                         }
                     }
                     self.check_all();
-                    if !self.game.1 && self.root.is_some() {
+                    if label == "Install" && !self.game.1 && self.root.is_some() {
                         self.log(Level::Warn, "The game folder is missing or wrong (game-dir.txt).");
                         self.tab = Tab::Game;
                     }
@@ -588,15 +623,21 @@ impl App {
     }
 
     fn fg_state(&self) -> (Tone, &'static str) {
-        match &self.fg {
-            None => (Tone::Quiet, "Checking"),
-            Some(f) => match (f.launch, f.done()) {
-                (Launch::Streamline, true) => (Tone::Good, "Streamline"),
-                (Launch::Streamline, false) => (Tone::Bad, "Files missing"),
-                (Launch::Ngx, _) => (Tone::Quiet, "NGX"),
-                (Launch::Unknown, _) => (Tone::Bad, "Unknown launcher"),
-            },
+        match (&self.mfg, &self.fg) {
+            (_, Some(f)) if f.launch == Launch::Unknown => (Tone::Bad, "Unknown launcher"),
+            (None, _) => (Tone::Quiet, "Checking"),
+            (Some(m), _) if m.ready() => (Tone::Good, "Ready"),
+            (Some(_), _) => (Tone::Warn, "Needs setup"),
         }
+    }
+
+    fn detected_gen(&self) -> Option<Gen> {
+        Some(framegen::generation(&self.adapters)).filter(|g| *g != Gen::Unknown)
+    }
+
+    /// The generation the page sets up for: the player's pick, else the detected one.
+    fn gen(&self) -> Gen {
+        self.gen_override.or(self.detected_gen()).unwrap_or(Gen::Other)
     }
 
     fn game_state(&self) -> (Tone, &'static str) {
@@ -669,6 +710,28 @@ impl App {
                 let Some(root) = self.root.clone() else { return };
                 self.busy = Some("Switching to Streamline".into());
                 self.w.spawn("Frame generation", move |w| fgfix::apply(&root, w));
+            }
+            Action::SetGen(g) => {
+                self.gen_override = if Some(g) == self.detected_gen() { None } else { Some(g) };
+                if !g.multipliers().contains(&self.mult) {
+                    self.mult = 2;
+                }
+                self.check_all();
+            }
+            Action::SetMult(m) => {
+                self.mult = m;
+                self.mult_chosen = true;
+            }
+            Action::FgSetup => {
+                let Some(root) = self.root.clone() else { return };
+                let (gen, mult) = (self.gen(), self.mult);
+                self.busy = Some(format!("Setting up frame generation ({}, {mult}x)", gen.label()));
+                self.w.spawn("Frame generation", move |w| framegen::setup(&root, gen, mult, w));
+            }
+            Action::FgRemove => {
+                let Some(root) = self.root.clone() else { return };
+                self.busy = Some("Removing OptiScaler and MFG Unlocker".into());
+                self.w.spawn("Frame generation", move |_| framegen::remove(&root));
             }
             Action::FgRevert => {
                 let Some(root) = self.root.clone() else { return };
@@ -882,15 +945,17 @@ impl App {
     fn card_framegen(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
         let (tone, state) = self.fg_state();
         Self::card_head(ui, "Frame generation", tone, state);
-        ui.label(RichText::new("DLSS frame generation backend").size(12.5).color(MUTED));
+        ui.label(RichText::new(format!("Route for {}", self.gen().label())).size(12.5).color(MUTED));
         ui.add_space(6.0);
-        let (src, mult) = match &self.fg {
-            Some(f) => (f.source.label().to_string(), f.multiplier.as_ref().map_or("larp's default".to_string(), |m| m.0.clone())),
-            None => ("-".into(), "-".into()),
+        let mult = self.fg.as_ref().and_then(|f| f.multiplier.as_ref()).map_or("larp's default".to_string(), |m| m.0.clone());
+        let backend = match self.fg.as_ref().map(|f| f.launch) {
+            Some(Launch::Streamline) => "Streamline",
+            Some(Launch::Ngx) => "NGX",
+            _ => "-",
         };
-        rows(ui, "ov_fg", &[("Set in", src, TEXT), ("Multiplier", mult, TEXT)]);
+        rows(ui, "ov_fg", &[("Multiplier", mult, TEXT), ("Backend", backend.to_string(), TEXT)]);
         ui.add_space(10.0);
-        let b = if tone == Tone::Bad { primary("Configure") } else { secondary("Configure") };
+        let b = if tone == Tone::Good { secondary("Configure") } else { primary("Set up") };
         if wide(ui, true, b).clicked() {
             act.push(Action::Tab(Tab::Framegen));
         }
@@ -1147,82 +1212,128 @@ impl App {
     }
 
     fn framegen(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
-        page_title(ui, "Frame generation", "Streamline replaces larp's NGX path for DLSS frame generation, which stutters from 3x on RTX 50 (larpcity/larp#3757).");
-        if !self.has_nvidia() {
-            ui.colored_label(WARNING, "No NVIDIA card detected: Streamline is for RTX 40 and RTX 50 cards.");
-        }
-        let Some(f) = &self.fg else {
-            ui.spinner();
-            return;
-        };
+        page_title(ui, "Frame generation", "Set up for the card in this PC, the way LarpCity's FRAME-GENERATION.md describes it.");
+        let gen = self.gen();
         let idle = self.busy.is_none();
+        let card_name = self.adapters.iter().filter(|a| a.vendor == gpu::NVIDIA).max_by_key(|a| a.vram).or(self.adapters.first()).map_or("No graphics card detected".to_string(), |a| a.name.clone());
         card(ui, |ui| {
             ui.set_width(ui.available_width());
             let (tone, state) = self.fg_state();
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Backend").font(semibold(16.0)).color(TEXT));
+                ui.label(RichText::new(&card_name).font(semibold(16.0)).color(TEXT));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| pill(ui, tone, state));
             });
-            ui.add_space(6.0);
-            let layout = if f.user_ps1 {
-                ("New: own lines in user.ps1".to_string(), TEXT)
-            } else if f.launch == Launch::Unknown {
-                ("bin\\launch.ps1 is missing or unknown".to_string(), DANGER)
-            } else {
-                ("Old: own lines in bin\\launch.ps1, an update replaces it".to_string(), WARNING)
-            };
-            let mult = f.multiplier.as_ref().map_or("larp's default".to_string(), |(v, s)| {
-                format!("{v} ({})", if *s == Source::Menu { "F10 setting" } else { s.label() })
-            });
-            rows(ui, "fg_rows", &[("Set in", f.source.label().to_string(), TEXT), ("Multiplier", mult, TEXT), ("Layout", layout.0, layout.1)]);
+            ui.label(RichText::new(route_text(gen)).color(MUTED));
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                let sel = match f.launch {
-                    Launch::Ngx => Some(0),
-                    Launch::Streamline => Some(1),
-                    Launch::Unknown => None,
-                };
-                if let Some(i) = segmented(ui, idle && f.launch != Launch::Unknown, &["NGX", "Streamline"], sel) {
-                    act.push(if i == 1 { Action::FgApply } else { Action::FgRevert });
+                ui.label(RichText::new("Card").color(MUTED));
+                ui.add_space(14.0);
+                let names: Vec<String> = Gen::CHOICES
+                    .iter()
+                    .map(|g| if Some(*g) == self.detected_gen() { format!("{} (detected)", g.label()) } else { g.label().to_string() })
+                    .collect();
+                let opts: Vec<&str> = names.iter().map(String::as_str).collect();
+                if let Some(i) = segmented(ui, idle, &opts, Gen::CHOICES.iter().position(|g| *g == gen)) {
+                    act.push(Action::SetGen(Gen::CHOICES[i]));
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if f.launch == Launch::Streamline && !f.done() {
-                        if ui.add_enabled(idle, primary("Download missing files")).clicked() {
-                            act.push(Action::FgApply);
-                        }
-                    } else if f.launch == Launch::Streamline && ui.add_enabled(idle, secondary("Verify files")).clicked() {
-                        act.push(Action::FgApply);
-                    }
-                });
             });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Frames").color(MUTED));
+                ui.add_space(4.0);
+                let mults = gen.multipliers();
+                let names: Vec<String> = mults.iter().map(|m| format!("{m}x")).collect();
+                let opts: Vec<&str> = names.iter().map(String::as_str).collect();
+                if let Some(i) = segmented(ui, idle, &opts, mults.iter().position(|m| *m == self.mult)) {
+                    act.push(Action::SetMult(mults[i]));
+                }
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let ready = self.mfg.as_ref().is_some_and(|m| m.ready());
+                let label = if ready { format!("Apply {}x again", self.mult) } else { format!("Set up for {}x", self.mult) };
+                let b = if ready { secondary(label) } else { primary(label) };
+                if ui.add_enabled(idle && self.root.is_some(), b).clicked() {
+                    act.push(Action::FgSetup);
+                }
+                if gen == Gen::Rtx2030 && self.mfg.as_ref().is_some_and(|m| !m.installed.is_empty()) && ui.add_enabled(idle, secondary("Remove")).clicked() {
+                    act.push(Action::FgRemove);
+                }
+            });
+            ui.label(RichText::new(setup_note(gen)).size(12.0).color(FAINT));
         });
+
         ui.add_space(18.0);
-        section(ui, "Files in bin\\streamline");
+        section(ui, "What this card needs");
         card(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::Grid::new("fg_files").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
-                for (name, st) in &f.files {
-                    ui.label(RichText::new(*name).font(mono(12.5)).color(TEXT));
-                    let tone = match st {
-                        FileState::Ok | FileState::OtherSigned => Tone::Good,
-                        FileState::Outdated => Tone::Warn,
-                        FileState::Bad | FileState::Missing => Tone::Bad,
-                    };
-                    pill(ui, tone, st.label());
-                    ui.end_row();
+            match &self.mfg {
+                None => {
+                    ui.spinner();
                 }
-            });
+                Some(m) => {
+                    egui::Grid::new("needs").num_columns(3).spacing([20.0, 9.0]).show(ui, |ui| {
+                        for n in &m.needs {
+                            ui.label(RichText::new(&n.what).color(TEXT));
+                            pill(ui, if n.ok { Tone::Good } else { Tone::Bad }, if n.ok { "OK" } else { "Missing" });
+                            ui.label(RichText::new(&n.detail).font(mono(11.5)).color(FAINT));
+                            ui.end_row();
+                        }
+                    });
+                    if !m.has_settings {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Start the game once so larp writes its settings; then the F10 values can be set here.").size(12.0).color(WARNING));
+                    }
+                }
+            }
         });
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(format!(
-                "Missing files come from NVIDIA's Streamline SDK {} on GitHub (about 265 MB, SHA-256 pinned); only the five sl.* DLLs are copied. \
-                 nvngx_dlssg.dll comes from bin\\dlss. If it shows as outdated after a full update, verify the files.",
-                fgfix::SDK_VERSION
-            ))
-            .size(12.0)
-            .color(FAINT),
-        );
+
+        // Pacing: on RTX 40 and 50 the backend is a choice; on RTX 20/30 the route needs Streamline.
+        if matches!(gen, Gen::Rtx50 | Gen::Rtx40) {
+            if let Some(f) = &self.fg {
+                ui.add_space(18.0);
+                section(ui, "Pacing backend");
+                card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("larp's own NGX path judders from 3x on some cards (larpcity/larp#3757). NVIDIA Streamline paces the frames itself.").color(MUTED));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let sel = match f.launch {
+                            Launch::Ngx => Some(0),
+                            Launch::Streamline => Some(1),
+                            Launch::Unknown => None,
+                        };
+                        if let Some(i) = segmented(ui, idle && f.launch != Launch::Unknown, &["NGX", "Streamline"], sel) {
+                            act.push(if i == 1 { Action::FgApply } else { Action::FgRevert });
+                        }
+                        ui.label(RichText::new(format!("set in {}", f.source.label())).color(FAINT));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if f.launch == Launch::Streamline && !f.done() {
+                                if ui.add_enabled(idle, primary("Download missing files")).clicked() {
+                                    act.push(Action::FgApply);
+                                }
+                            } else if f.launch == Launch::Streamline && ui.add_enabled(idle, secondary("Verify files")).clicked() {
+                                act.push(Action::FgApply);
+                            }
+                        });
+                    });
+                    if f.launch == Launch::Streamline {
+                        ui.add_space(8.0);
+                        egui::Grid::new("fg_files").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+                            for (name, st) in &f.files {
+                                ui.label(RichText::new(*name).font(mono(12.0)).color(TEXT));
+                                let tone = match st {
+                                    FileState::Ok | FileState::OtherSigned => Tone::Good,
+                                    FileState::Outdated => Tone::Warn,
+                                    FileState::Bad | FileState::Missing => Tone::Bad,
+                                };
+                                pill(ui, tone, st.label());
+                                ui.end_row();
+                            }
+                        });
+                    }
+                });
+            }
+        }
     }
 
     fn game_tab(&mut self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
@@ -1446,6 +1557,35 @@ impl App {
     }
 }
 
+/// What the route for a generation is, in one line.
+fn route_text(g: Gen) -> String {
+    match g {
+        Gen::Rtx50 => "RTX 50: DLSS frame generation 2x to 6x works as it is.".into(),
+        Gen::Rtx40 => "RTX 40: DLSS frame generation 2x as it is; 3x to 6x with larp's built-in MFG Unlocker.".into(),
+        Gen::Rtx2030 => format!(
+            "RTX 20/30: DLSS-G does not start on these cards. OptiScaler {} makes the frames with Intel's XeSS frame generation, MFG Unlocker {} raises it past 2x, and larp hands it over through NVIDIA Streamline.",
+            framegen::OPTI_VERSION,
+            framegen::MFG_VERSION
+        ),
+        Gen::OlderNvidia => "GTX: no DLSS frame generation. larp's MVFG (up to 6x) or FSR (2x) work on any card.".into(),
+        Gen::Other | Gen::Unknown => "AMD and Intel: larp's MVFG (up to 6x) or FSR frame generation (2x), built in.".into(),
+    }
+}
+
+fn setup_note(g: Gen) -> String {
+    match g {
+        Gen::Rtx2030 => format!(
+            "Downloads OptiScaler {} (about 70 MB), MFG Unlocker {} (about 5 MB, unsigned) and NVIDIA Streamline {} (about 265 MB) from their GitHub releases, each checked against a pinned SHA-256. Replaced files are backed up; Remove takes it all away again. In the game, Insert opens OptiScaler's menu.",
+            framegen::OPTI_VERSION,
+            framegen::MFG_VERSION,
+            fgfix::SDK_VERSION
+        ),
+        Gen::Rtx40 => "Sets LARP_MFG_UNLOCKER = 1 for 3x and more, and the F10 values: upscaler DLSS, frame generator DLSS, Reflex on. Nothing is downloaded.".into(),
+        Gen::Rtx50 => "Sets the F10 values: upscaler DLSS, frame generator DLSS, Reflex on. Nothing is downloaded.".into(),
+        _ => "Sets the F10 values: upscaler FSR, frame generator MVFG. Nothing is downloaded.".into(),
+    }
+}
+
 fn gsync_text(g: Gsync) -> &'static str {
     match g {
         Gsync::Off => "Off (in the profile)",
@@ -1478,11 +1618,6 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let mut act = Vec::new();
-        egui::Panel::bottom("status")
-            .resizable(false)
-            .exact_size(if self.log_open { 220.0 } else { 44.0 })
-            .frame(Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).inner_margin(Margin::symmetric(20, 10)))
-            .show(ui, |ui| self.status_bar(ui, &mut act));
         egui::Panel::left("nav")
             .resizable(false)
             .exact_size(SIDEBAR)
@@ -1492,6 +1627,11 @@ impl eframe::App for App {
                 egui::Panel::bottom("nav_bottom").resizable(false).show_separator_line(false).frame(Frame::new()).show(ui, |ui| self.sidebar_card(ui, &mut act));
                 self.sidebar(ui, &mut act);
             });
+        egui::Panel::bottom("status")
+            .resizable(false)
+            .exact_size(if self.log_open { 220.0 } else { 44.0 })
+            .frame(Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).inner_margin(Margin::symmetric(20, 10)))
+            .show(ui, |ui| self.status_bar(ui, &mut act));
         egui::CentralPanel::default().frame(Frame::new().fill(BG).inner_margin(Margin { left: 30, right: 30, top: 24, bottom: 16 })).show(ui, |ui| {
             if self.root.is_none() {
                 self.no_root(ui, &mut act);

@@ -33,6 +33,7 @@ pub enum Event {
     /// Ok(None): no NVIDIA driver.
     Nv(Result<Option<nv::Status>, String>),
     Fg(FgStatus),
+    Mfg(crate::framegen::MfgStatus),
     Done(String, Result<String, String>),
     /// VI Tools' own update check; `manual` checks report errors, the one at start stays quiet.
     SelfChecked { manual: bool, result: Result<Option<crate::update::Release>, String> },

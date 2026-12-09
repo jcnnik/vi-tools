@@ -130,7 +130,7 @@ pub fn reads_user_ps1(launch: &str) -> bool {
     launch.contains("user.ps1")
 }
 
-fn read_text(p: &Path) -> Option<String> {
+pub fn read_text(p: &Path) -> Option<String> {
     fs::read_to_string(p).ok().map(|t| t.trim_start_matches('\u{feff}').to_string())
 }
 
@@ -185,7 +185,7 @@ pub fn status(root: &Path) -> FgStatus {
 }
 
 /// larp's data folders (Larp\data\<title id>), where the F10 settings are kept.
-fn data_files(root: &Path) -> Vec<PathBuf> {
+pub fn data_files(root: &Path) -> Vec<PathBuf> {
     fs::read_dir(root.join("data")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()
 }
 
@@ -197,7 +197,7 @@ fn after_clear(text: &str) -> Option<String> {
 }
 
 /// The value of an active `key = value` line of an ini file, lowercased; "default" counts as unset.
-fn ini_value(text: &str, key: &str) -> Option<String> {
+pub fn ini_value(text: &str, key: &str) -> Option<String> {
     text.lines()
         .filter_map(|l| {
             let t = l.trim();
@@ -209,6 +209,73 @@ fn ini_value(text: &str, key: &str) -> Option<String> {
         })
         .last()
         .filter(|v| !v.is_empty() && v != "default")
+}
+
+/// The scripts launch.ps1 of this folder runs, and whether it runs user.ps1.
+pub fn scripts(root: &Path) -> (Scripts, bool) {
+    let launch_text = read_text(&launch_ps1(root));
+    let uses_user = launch_text.as_deref().is_some_and(reads_user_ps1);
+    let s = Scripts {
+        launch: launch_text.as_deref().and_then(after_clear),
+        user_env: if uses_user { read_text(&root.join("user.env")) } else { None },
+        user_ps1: if uses_user { read_text(&user_ps1(root)) } else { None },
+    };
+    (s, uses_user)
+}
+
+/// A value of the F10 menu's own file (menu_style.ini), lowercased.
+pub fn menu_value(root: &Path, key: &str) -> Option<String> {
+    data_files(root).iter().find_map(|d| read_text(&d.join("menu_style.ini")).and_then(|t| ini_value(&t, key)))
+}
+
+/// `text` with `$env:NAME` set to `value`, or with no active line for it (None). In user.ps1 the
+/// line goes at the end, in launch.ps1 right after the line that clears LARP_*. Earlier lines for
+/// it become comments. None: launch.ps1 without that line.
+pub fn set_var_text(text: &str, name: &str, value: Option<&str>, in_launch: bool) -> Option<String> {
+    let var = format!("$env:{}", name.to_ascii_lowercase());
+    let lines: Vec<&str> = text.lines().collect();
+    let start = if in_launch { clear_line(&lines)? + 1 } else { 0 };
+    let current = lines[start..].iter().filter_map(|l| assign_of(l, &var)).last();
+    if current.as_deref() == value.map(str::to_ascii_lowercase).as_deref() {
+        return Some(text.to_string());
+    }
+    let new_line = value.map(|v| format!("$env:{name} = '{v}'  # set by VI Tools"));
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 1);
+    for (i, l) in lines.iter().enumerate() {
+        if in_launch && i == start {
+            out.extend(new_line.clone());
+        }
+        if i >= start && assign_of(l, &var).is_some() {
+            // A line VI Tools wrote goes; one of the player's stays as a comment.
+            if !l.contains("# set by VI Tools") {
+                out.push(format!("# {l}"));
+            }
+        } else {
+            out.push(l.to_string());
+        }
+    }
+    if in_launch && start == lines.len() {
+        out.extend(new_line.clone());
+    }
+    if !in_launch {
+        out.extend(new_line);
+    }
+    let nl = newline(text);
+    let mut s = out.join(nl);
+    if text.ends_with('\n') || (!in_launch && !text.is_empty()) || text.is_empty() {
+        s.push_str(nl);
+    }
+    Some(s)
+}
+
+/// Sets a LARP_ variable where this layout keeps own lines: user.ps1 (made if missing) or launch.ps1.
+pub fn set_var(root: &Path, name: &str, value: Option<&str>) -> R<bool> {
+    if read_text(&launch_ps1(root)).as_deref().is_some_and(reads_user_ps1) {
+        let start = format!("{USER_HEADER}\r\n");
+        rewrite(&user_ps1(root), Some(&start), |t| set_var_text(t, name, value, false))
+    } else {
+        rewrite_launch(root, |t| set_var_text(t, name, value, true))
+    }
 }
 
 /// The scripts launch.ps1 runs, in its order: its own lines (after the clearing line), user.env, user.ps1.
@@ -347,7 +414,7 @@ pub fn append_user_lines(root: &Path, add: &[String]) -> R<Vec<String>> {
     Ok(added)
 }
 
-fn write_bom(p: &Path, text: &str) -> R<()> {
+pub fn write_bom(p: &Path, text: &str) -> R<()> {
     let mut out = vec![0xEF, 0xBB, 0xBF];
     out.extend_from_slice(text.as_bytes());
     Ok(fs::write(p, out)?)
@@ -363,7 +430,7 @@ pub fn launch_state(text: &str) -> Launch {
     }
 }
 
-fn newline(text: &str) -> &'static str {
+pub fn newline(text: &str) -> &'static str {
     if text.contains("\r\n") {
         "\r\n"
     } else {
@@ -431,7 +498,9 @@ fn rewrite(p: &Path, new_file: Option<&str>, f: impl FnOnce(&str) -> Option<Stri
     if new == text {
         return Ok(false);
     }
+    make_writable(&p.with_extension("ps1.bak"));
     fs::write(p.with_extension("ps1.bak"), &bytes)?;
+    make_writable(&p);
     let mut out = if bom { vec![0xEF, 0xBB, 0xBF] } else { Vec::new() };
     out.extend_from_slice(new.as_bytes());
     fs::write(&p, out)?;
@@ -439,6 +508,37 @@ fn rewrite(p: &Path, new_file: Option<&str>, f: impl FnOnce(&str) -> Option<Stri
 }
 
 pub fn apply(root: &Path, w: &Worker) -> R<String> {
+    ensure_streamline(root, w)?;
+    // 3. The switch: in user.ps1 from v1.3.1 on, else in launch.ps1.
+    if read_text(&launch_ps1(root)).as_deref().is_some_and(reads_user_ps1) {
+        let start = format!("{USER_HEADER}\r\n");
+        if rewrite(&user_ps1(root), Some(&start), |t| Some(enable_user(t)))? {
+            w.log("[3/3] user.ps1: set LARP_FG_BACKEND = streamline.");
+        } else {
+            w.log("[3/3] user.ps1 already uses Streamline.");
+        }
+    } else if rewrite_launch(root, enable)? {
+        w.log("[3/3] Switched launch.ps1 (backup: bin\\launch.ps1.bak).");
+    } else {
+        w.log("[3/3] launch.ps1 already uses Streamline.");
+    }
+    Ok("Streamline is on. Start the game and turn on DLSS frame generation in the F10 menu.".into())
+}
+
+/// Clears the read-only flag of a file about to be replaced (fs::copy keeps it from the source).
+pub fn make_writable(p: &Path) {
+    if let Ok(m) = fs::metadata(p) {
+        let mut perm = m.permissions();
+        if perm.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perm.set_readonly(false);
+            let _ = fs::set_permissions(p, perm);
+        }
+    }
+}
+
+/// Streamline's DLLs and nvngx_dlssg.dll in bin\streamline, downloaded and copied as needed.
+pub fn ensure_streamline(root: &Path, w: &Worker) -> R<()> {
     if !root.join("bin").join("larp.exe").is_file() || !launch_ps1(root).is_file() {
         return Err("not a complete Larp folder (bin\\larp.exe or bin\\launch.ps1 is missing)".into());
     }
@@ -472,6 +572,7 @@ pub fn apply(root: &Path, w: &Worker) -> R<String> {
             got.push((name, v));
         }
         for (name, v) in got {
+            make_writable(&d.join(name));
             fs::write(d.join(name), v)?;
             w.log(format!("      copied {name}"));
         }
@@ -481,6 +582,7 @@ pub fn apply(root: &Path, w: &Worker) -> R<String> {
 
     // 2. The frame generation model next to Streamline, the same as in bin\dlss.
     let ours = d.join(DLSSG);
+    make_writable(&ours);
     if ours.is_file() && sha256_file(&ours)? == sha256_file(&dlssg)? {
         w.log(format!("[2/3] {DLSSG} is up to date."));
     } else {
@@ -488,20 +590,7 @@ pub fn apply(root: &Path, w: &Worker) -> R<String> {
         w.log(format!("[2/3] Copied {DLSSG} from bin\\dlss."));
     }
 
-    // 3. The switch: in user.ps1 from v1.3.1 on, else in launch.ps1.
-    if read_text(&launch_ps1(root)).as_deref().is_some_and(reads_user_ps1) {
-        let start = format!("{USER_HEADER}\r\n");
-        if rewrite(&user_ps1(root), Some(&start), |t| Some(enable_user(t)))? {
-            w.log("[3/3] user.ps1: set LARP_FG_BACKEND = streamline.");
-        } else {
-            w.log("[3/3] user.ps1 already uses Streamline.");
-        }
-    } else if rewrite_launch(root, enable)? {
-        w.log("[3/3] Switched launch.ps1 (backup: bin\\launch.ps1.bak).");
-    } else {
-        w.log("[3/3] launch.ps1 already uses Streamline.");
-    }
-    Ok("Streamline is on. Start the game and turn on DLSS frame generation in the F10 menu.".into())
+    Ok(())
 }
 
 pub fn revert(root: &Path) -> R<String> {
@@ -602,6 +691,22 @@ mod tests {
         let ngx = set_user_backend(&enable_user(""), false);
         assert_eq!(last_backend(&ngx).as_deref(), Some("ngx"));
         assert_eq!(last_backend(&enable_user(&ngx)).as_deref(), Some("streamline"));
+    }
+
+    #[test]
+    fn sets_any_variable() {
+        let u = set_var_text("# x\r\n$env:LARP_MFG_UNLOCKER = '0'\r\n", "LARP_MFG_UNLOCKER", Some("1"), false).unwrap();
+        assert!(u.contains("# $env:LARP_MFG_UNLOCKER = '0'") && u.ends_with("$env:LARP_MFG_UNLOCKER = '1'  # set by VI Tools\r\n"));
+        assert_eq!(set_var_text(&u, "LARP_MFG_UNLOCKER", Some("1"), false).unwrap(), u);
+        let off = set_var_text(&u, "LARP_MFG_UNLOCKER", None, false).unwrap();
+        assert!(!off.lines().any(|l| l.starts_with("$env:LARP_MFG_UNLOCKER")));
+        assert!(!off.contains("set by VI Tools"), "our own line goes, not a comment of it: {off}");
+        let l = set_var_text(NEW_LAUNCH, "LARP_MFG_UNLOCKER", Some("1"), true).unwrap();
+        let lines: Vec<&str> = l.lines().collect();
+        assert!(lines[1].contains("Remove-Item") && lines[2].starts_with("$env:LARP_MFG_UNLOCKER = '1'"));
+        assert_eq!(set_var_text("no clearing line", "LARP_X", Some("1"), true), None);
+        let fresh = set_var_text("", "LARP_FG_BACKEND", Some("streamline"), false).unwrap();
+        assert_eq!(last_backend(&fresh).as_deref(), Some("streamline"));
     }
 
     #[test]

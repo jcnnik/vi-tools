@@ -46,8 +46,9 @@ pub fn adapters() -> Vec<Adapter> {
 pub fn adapters() -> Vec<Adapter> {
     // Debug builds only: a pretend card, to try the window elsewhere.
     #[cfg(debug_assertions)]
-    if std::env::var_os("LARP_UPDATER_FAKE_NVIDIA").is_some() {
-        return vec![Adapter { name: "NVIDIA GeForce RTX 5080".into(), vendor: NVIDIA, vram: 16 * GIB }];
+    if let Ok(v) = std::env::var("LARP_UPDATER_FAKE_NVIDIA") {
+        let name = if v.len() > 3 { v } else { "NVIDIA GeForce RTX 5080".into() };
+        return vec![Adapter { name, vendor: NVIDIA, vram: 10 * GIB }];
     }
     Vec::new()
 }

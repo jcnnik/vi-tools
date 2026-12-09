@@ -1,0 +1,619 @@
+//! Frame generation set up for the card in this PC, as LarpCity's FRAME-GENERATION.md describes it:
+//!
+//! - RTX 50: DLSS frame generation 2x to 6x as it is.
+//! - RTX 40: DLSS 2x as it is; 3x to 6x with larp's built-in MFG Unlocker (`LARP_MFG_UNLOCKER=1`),
+//!   which needs DLSS-G 310.1 or newer in bin\dlss.
+//! - RTX 20/30: DLSS-G does not start there. OptiScaler answers in its place with Intel's XeSS
+//!   frame generation, MFG Unlocker raises that past 2x, and larp hands frame generation to
+//!   Streamline (`LARP_MFG_UNLOCKER=1`, `LARP_FG_BACKEND=streamline`). LarpCity ships none of these
+//!   files, so they are downloaded from their own GitHub releases, each pinned by SHA-256.
+//! - GTX, AMD, Intel: FSR frame generation (2x) or MVFG (up to 6x), built in.
+//!
+//! Every file this puts in bin\ is listed in .larp-updater\framegen.txt, and every file it would
+//! replace is backed up first, so `remove` can take it all away again.
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use crate::fgfix;
+use crate::gpu::{Adapter, NVIDIA};
+use crate::install::{fetch, sha256, sha256_file, STATE};
+use crate::task::{Worker, R};
+
+/// OptiScaler's release and the files of it larp needs, with the name each gets in bin\.
+pub const OPTI_VERSION: &str = "0.9.5";
+const OPTI_URL: &str = "https://github.com/optiscaler/OptiScaler/releases/download/v0.9.5/Optiscaler_0.9.5-final.20261116.7z";
+const OPTI_SHA256: &str = "77e3ed76bed04e1fb32bacb5a72799ff172f3da22ed5231c0cf3e84fe6761662";
+const OPTI_SIZE: u64 = 70_418_897;
+const OPTI_FILES: [(&str, &str, &str); 5] = [
+    ("OptiScaler.dll", "dxgi.dll", "e2300905b2b7e6e14c8c4b02c0c555c4582fafc92a2e36e117ce027b7e259d59"),
+    ("OptiScaler.ini", "OptiScaler.ini", "4f3314dc1fc4ecad800b2ce99c2adf972eda3954504dc3a273487ddaab75924d"),
+    ("libxess_fg.dll", "libxess_fg.dll", "ec5e0c65e075570c6ede72618bb666d0be0c2e10b2ea9762c0fe8cb8e375ab27"),
+    ("libxell.dll", "libxell.dll", "d2030dcd694fda8f2ec7e044b13e6db8f0b56d4ba9113a5efad334e3f3ded8c7"),
+    ("libxess.dll", "libxess.dll", "251659dd84a3e84de67c886a4186e01f3eca49b00641906fe38bb6b807e5d5b7"),
+];
+/// MFG Unlocker's release; its DLL goes in bin\ as winmm.dll.
+pub const MFG_VERSION: &str = "1.7.3";
+const MFG_URL: &str = "https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip";
+const MFG_SHA256: &str = "004a22747fd00aa0ea906b5d9a6f2f7ef35578631b7f3849da73cba811cd1222";
+const MFG_SIZE: u64 = 5_365_303;
+const MFG_DLL: (&str, &str, &str) = ("MFGUnlocker.dll", "winmm.dll", "ae31d1d40ad47c017e7a61c94b40ee828475ebc544bf4a84711c70b7fa46db7c");
+/// DLSS-G that larp's built-in unlocker needs on RTX 40.
+const DLSSG_MIN: [u16; 2] = [310, 1];
+const MANIFEST: &str = "framegen.txt";
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Gen {
+    Rtx50,
+    Rtx40,
+    /// RTX 20 and 30: the same route.
+    Rtx2030,
+    /// GTX and older NVIDIA cards.
+    OlderNvidia,
+    /// AMD or Intel.
+    Other,
+    Unknown,
+}
+
+impl Gen {
+    pub const CHOICES: [Gen; 5] = [Gen::Rtx50, Gen::Rtx40, Gen::Rtx2030, Gen::OlderNvidia, Gen::Other];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Gen::Rtx50 => "RTX 50",
+            Gen::Rtx40 => "RTX 40",
+            Gen::Rtx2030 => "RTX 20/30",
+            Gen::OlderNvidia => "GTX",
+            Gen::Other => "AMD / Intel",
+            Gen::Unknown => "Unknown",
+        }
+    }
+
+    /// The multipliers this card can reach through its route.
+    pub fn multipliers(self) -> &'static [u8] {
+        match self {
+            Gen::Rtx50 | Gen::Rtx40 => &[2, 3, 4, 5, 6],
+            // OptiScaler's InterpolationCount goes to 4 (5x); the docs advise starting at 2x.
+            Gen::Rtx2030 => &[2, 3, 4],
+            Gen::OlderNvidia | Gen::Other | Gen::Unknown => &[2, 3, 4, 5, 6],
+        }
+    }
+
+    /// The F10 frame generator this route uses.
+    fn generator(self) -> &'static str {
+        match self {
+            Gen::Rtx50 | Gen::Rtx40 | Gen::Rtx2030 => "dlss",
+            Gen::OlderNvidia | Gen::Other | Gen::Unknown => "mvfg",
+        }
+    }
+
+    fn upscaler(self) -> &'static str {
+        match self {
+            Gen::Rtx50 | Gen::Rtx40 | Gen::Rtx2030 => "dlss",
+            Gen::OlderNvidia | Gen::Other | Gen::Unknown => "fsr",
+        }
+    }
+}
+
+/// The generation from an adapter name, as DXGI gives it.
+pub fn generation_of(name: &str) -> Gen {
+    let n = name.to_ascii_lowercase();
+    if n.contains("blackwell") {
+        return Gen::Rtx50;
+    }
+    if n.contains(" ada") {
+        return Gen::Rtx40;
+    }
+    if n.contains("quadro rtx") {
+        return Gen::Rtx2030;
+    }
+    // Workstation Ampere: "NVIDIA RTX A4000".
+    if n.split_whitespace().any(|w| w.len() >= 4 && w.starts_with('a') && w[1..].chars().all(|c| c.is_ascii_digit())) && n.contains("rtx") {
+        return Gen::Rtx2030;
+    }
+    if let Some(i) = n.find("rtx") {
+        let digits: String = n[i + 3..].trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.len() >= 4 {
+            return match &digits[..2] {
+                "50" | "60" => Gen::Rtx50,
+                "40" => Gen::Rtx40,
+                "20" | "30" => Gen::Rtx2030,
+                _ => Gen::Unknown,
+            };
+        }
+    }
+    if n.contains("gtx") || n.contains("geforce") || n.contains("quadro") {
+        return Gen::OlderNvidia;
+    }
+    Gen::Unknown
+}
+
+/// The generation of the card that counts: the NVIDIA card with the most memory, else AMD/Intel.
+pub fn generation(adapters: &[Adapter]) -> Gen {
+    match adapters.iter().filter(|a| a.vendor == NVIDIA).max_by_key(|a| a.vram) {
+        Some(a) => generation_of(&a.name),
+        None if adapters.is_empty() => Gen::Unknown,
+        None => Gen::Other,
+    }
+}
+
+/// One thing a route needs, and whether it is there.
+#[derive(Clone, Debug)]
+pub struct Need {
+    pub what: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct MfgStatus {
+    pub gen: Gen,
+    pub needs: Vec<Need>,
+    /// The F10 settings file exists (larp has started once).
+    pub has_settings: bool,
+    /// Files of the RTX 20/30 route that VI Tools put there.
+    pub installed: Vec<String>,
+}
+
+impl MfgStatus {
+    pub fn ready(&self) -> bool {
+        self.needs.iter().all(|n| n.ok)
+    }
+}
+
+fn bin(root: &Path) -> PathBuf {
+    root.join("bin")
+}
+
+fn manifest(root: &Path) -> PathBuf {
+    root.join(STATE).join(MANIFEST)
+}
+
+fn read_manifest(root: &Path) -> Vec<String> {
+    fs::read_to_string(manifest(root)).map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default()
+}
+
+/// The settings file larp keeps the F10 values in, if larp has started once.
+fn settings_file(root: &Path) -> Option<PathBuf> {
+    fgfix::data_files(root).into_iter().map(|d| d.join("settings.ini")).find(|p| p.is_file())
+}
+
+fn setting(root: &Path, key: &str) -> Option<String> {
+    settings_file(root).and_then(|p| fgfix::read_text(&p)).and_then(|t| fgfix::ini_value(&t, key))
+}
+
+/// The version of a DLL from its resource, as (major, minor, build, patch).
+#[cfg(windows)]
+pub fn file_version(path: &Path) -> Option<[u16; 4]> {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO};
+    let wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: buffers sized as the API asks; the pointer VerQueryValueW returns points into `buf`.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(wide.as_ptr(), std::ptr::null_mut());
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        if GetFileVersionInfoW(wide.as_ptr(), 0, size, buf.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
+        let mut info: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        let root: Vec<u16> = "\\\0".encode_utf16().collect();
+        if VerQueryValueW(buf.as_ptr().cast(), root.as_ptr(), &mut info, &mut len) == 0 || info.is_null() {
+            return None;
+        }
+        let f = &*(info as *const VS_FIXEDFILEINFO);
+        Some([(f.dwFileVersionMS >> 16) as u16, f.dwFileVersionMS as u16, (f.dwFileVersionLS >> 16) as u16, f.dwFileVersionLS as u16])
+    }
+}
+
+#[cfg(not(windows))]
+pub fn file_version(_: &Path) -> Option<[u16; 4]> {
+    None
+}
+
+/// What the OptiScaler.ini has to say for this route, by section.
+const OPTI_INI: [(&str, &str, &str); 4] = [("Upscalers", "Dx12Upscaler", "dlss"), ("FrameGen", "Enabled", "true"), ("FrameGen", "FGInput", "dlssg"), ("FrameGen", "FGOutput", "xefg")];
+
+/// The value of `key` in `[section]` of an ini file, lowercased.
+pub fn ini_get(text: &str, section: &str, key: &str) -> Option<String> {
+    let mut inside = false;
+    for l in text.lines() {
+        let t = l.trim();
+        if let Some(name) = t.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+            inside = name.eq_ignore_ascii_case(section);
+            continue;
+        }
+        if inside && !t.starts_with([';', '#']) {
+            if let Some((k, v)) = t.split_once('=') {
+                if k.trim().eq_ignore_ascii_case(key) {
+                    return Some(v.trim().to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `text` with `key` in `[section]` set to `value`: the first such line is replaced, keeping its
+/// spacing around `=`; without one the key goes at the end of the section (made if missing).
+pub fn ini_set(text: &str, section: &str, key: &str, value: &str) -> String {
+    let nl = fgfix::newline(text);
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut inside = false;
+    let mut section_end = None;
+    for i in 0..lines.len() {
+        let t = lines[i].trim().to_string();
+        if let Some(name) = t.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+            if inside {
+                section_end = Some(i);
+                break;
+            }
+            inside = name.eq_ignore_ascii_case(section);
+            if inside {
+                section_end = Some(lines.len());
+            }
+            continue;
+        }
+        if inside && !t.starts_with([';', '#']) {
+            if let Some((k, _)) = t.split_once('=') {
+                if k.trim().eq_ignore_ascii_case(key) {
+                    let spaced = lines[i].contains(" = ");
+                    lines[i] = if spaced { format!("{} = {value}", k.trim()) } else { format!("{}={value}", k.trim()) };
+                    return finish(lines, nl, text);
+                }
+            }
+        }
+    }
+    let spaced = text.contains(" = ");
+    let line = if spaced { format!("{key} = {value}") } else { format!("{key}={value}") };
+    match section_end {
+        Some(mut end) => {
+            // After the section's last non-empty line.
+            while end > 0 && lines[end - 1].trim().is_empty() {
+                end -= 1;
+            }
+            lines.insert(end, line);
+        }
+        None => {
+            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push(format!("[{section}]"));
+            lines.push(line);
+        }
+    }
+    finish(lines, nl, text)
+}
+
+fn finish(lines: Vec<String>, nl: &str, old: &str) -> String {
+    let mut s = lines.join(nl);
+    if old.ends_with('\n') || old.is_empty() {
+        s.push_str(nl);
+    }
+    s
+}
+
+/// A DLL in bin\: the pinned one, another one with that name, or none.
+fn dll_state(p: &Path, hash: &str) -> (bool, String) {
+    if !p.is_file() {
+        return (false, "missing".into());
+    }
+    if sha256_file(p).is_ok_and(|h| h == hash) {
+        (true, "installed".into())
+    } else {
+        (true, "present (another version)".into())
+    }
+}
+
+pub fn status(root: &Path, gen: Gen) -> MfgStatus {
+    let (scripts, _) = fgfix::scripts(root);
+    let unlocker = scripts.effective("larp_mfg_unlocker", fgfix::menu_value(root, "mfg_unlocker")).map(|(v, _)| v);
+    let backend = scripts.effective("larp_fg_backend", fgfix::menu_value(root, "fg_backend")).map(|(v, _)| v);
+    let generator = scripts.effective("larp_frame_generator", setting(root, "frame_generator")).map(|(v, _)| v);
+    let upscaler = scripts.effective("larp_upscaler", setting(root, "upscaler")).map(|(v, _)| v);
+    let multiplier = scripts.effective("larp_frame_generation", setting(root, "frame_generation")).map(|(v, _)| v);
+    let mut needs = Vec::new();
+    let on = |v: &Option<String>| v.as_deref().is_some_and(|v| v == "1" || v == "on" || v == "true");
+
+    match gen {
+        Gen::Rtx40 => {
+            let ver = file_version(&bin(root).join("dlss").join(fgfix::DLSSG));
+            let ok = ver.is_none_or(|v| [v[0], v[1]] >= DLSSG_MIN);
+            needs.push(Need {
+                what: "DLSS-G 310.1 or newer".into(),
+                ok,
+                detail: ver.map_or("bin\\dlss\\nvngx_dlssg.dll".into(), |v| format!("{}.{}.{}", v[0], v[1], v[2])),
+            });
+            let above_2x = multiplier.as_deref().and_then(|m| m.trim_end_matches('x').parse::<u8>().ok()).is_some_and(|m| m > 2);
+            let ok = on(&unlocker) || !above_2x;
+            let detail = if on(&unlocker) { "on" } else if above_2x { "off" } else { "not needed for 2x" };
+            needs.push(Need { what: "Built-in MFG Unlocker (for 3x to 6x)".into(), ok, detail: detail.into() });
+        }
+        Gen::Rtx2030 => {
+            for (_, dst, hash) in OPTI_FILES.iter().filter(|f| f.0 != "OptiScaler.ini") {
+                let (ok, detail) = dll_state(&bin(root).join(dst), hash);
+                let what = if *dst == "dxgi.dll" { format!("OptiScaler {OPTI_VERSION} (dxgi.dll)") } else { (*dst).to_string() };
+                needs.push(Need { what, ok, detail });
+            }
+            let ini = fgfix::read_text(&bin(root).join("OptiScaler.ini"));
+            let ini_ok = ini.as_deref().is_some_and(|t| OPTI_INI.iter().all(|(s, k, v)| ini_get(t, s, k).as_deref() == Some(*v)));
+            needs.push(Need {
+                what: "OptiScaler.ini: DLSS-G in, XeFG out".into(),
+                ok: ini_ok,
+                detail: if ini.is_none() { "missing".into() } else if ini_ok { "set".into() } else { "not set for larp".into() },
+            });
+            let (ok, detail) = dll_state(&bin(root).join(MFG_DLL.1), MFG_DLL.2);
+            let alt = ["mfg\\winmm.dll", "mfg\\MFGUnlocker.dll"].iter().any(|p| bin(root).join(p).is_file());
+            needs.push(Need { what: format!("MFG Unlocker {MFG_VERSION} (winmm.dll)"), ok: ok || alt, detail: if alt && !ok { "present in bin\\mfg".into() } else { detail } });
+            let st = fgfix::status(root);
+            let sl_ok = st.files.iter().all(|f| f.1.good());
+            let missing = st.files.iter().filter(|f| !f.1.good()).count();
+            needs.push(Need {
+                what: format!("NVIDIA Streamline {} (bin\\streamline)", fgfix::SDK_VERSION),
+                ok: sl_ok,
+                detail: if sl_ok { "installed".into() } else { format!("{missing} of {} files missing", st.files.len()) },
+            });
+            needs.push(Need { what: "LARP_MFG_UNLOCKER = 1".into(), ok: on(&unlocker), detail: unlocker.clone().unwrap_or("not set".into()) });
+            let sl = backend.as_deref().is_some_and(|b| b == "streamline" || b == "sl");
+            needs.push(Need { what: "LARP_FG_BACKEND = streamline".into(), ok: sl, detail: backend.clone().unwrap_or("not set".into()) });
+        }
+        _ => {}
+    }
+    // The F10 values every route needs.
+    let want_gen = gen.generator();
+    let gen_ok = match gen {
+        Gen::OlderNvidia | Gen::Other | Gen::Unknown => generator.as_deref().is_some_and(|g| g == "mvfg" || g == "fsr" || g == "ditto"),
+        _ => generator.as_deref() == Some(want_gen),
+    };
+    needs.push(Need { what: format!("F10 frame generator: {}", if want_gen == "dlss" { "DLSS" } else { "MVFG or FSR" }), ok: gen_ok, detail: generator.clone().unwrap_or("default".into()) });
+    let up_ok = match gen.upscaler() {
+        "dlss" => upscaler.as_deref() == Some("dlss"),
+        _ => upscaler.as_deref().is_some_and(|u| u != "off"),
+    };
+    needs.push(Need {
+        what: format!("F10 upscaler: {}", if gen.upscaler() == "dlss" { "DLSS" } else { "FSR or DLSS" }),
+        ok: up_ok,
+        detail: upscaler.clone().unwrap_or("default".into()),
+    });
+    let mult_ok = multiplier.as_deref().is_some_and(|m| m != "off");
+    needs.push(Need { what: "F10 frame generation on".into(), ok: mult_ok, detail: multiplier.clone().unwrap_or("default".into()) });
+
+    MfgStatus { gen, needs, has_settings: settings_file(root).is_some(), installed: read_manifest(root) }
+}
+
+/// larp.exe is running: Windows refuses to open it for writing (sharing violation).
+fn game_running(root: &Path) -> bool {
+    matches!(fs::OpenOptions::new().write(true).open(bin(root).join("larp.exe")), Err(e) if e.raw_os_error() == Some(32))
+}
+
+/// Copies a file that is about to be replaced into the backup folder of this run.
+fn backup(root: &Path, rel: &str, dir: &Path) -> R<()> {
+    let src = bin(root).join(rel);
+    if src.is_file() {
+        let dst = dir.join(rel);
+        fs::create_dir_all(dst.parent().unwrap())?;
+        fs::copy(&src, &dst)?;
+    }
+    Ok(())
+}
+
+fn backup_dir(root: &Path, what: &str) -> PathBuf {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    root.join(STATE).join("backup").join(format!("{what}-{t}"))
+}
+
+/// Sets up frame generation for `gen` at `mult`x. Returns what it did, in one line.
+pub fn setup(root: &Path, gen: Gen, mult: u8, w: &Worker) -> R<String> {
+    if game_running(root) {
+        return Err("larp.exe is running: close the game first".into());
+    }
+    match gen {
+        Gen::Rtx2030 => setup_2030(root, mult, w)?,
+        Gen::Rtx40 => {
+            let ver = file_version(&bin(root).join("dlss").join(fgfix::DLSSG));
+            if ver.is_some_and(|v| [v[0], v[1]] < DLSSG_MIN) {
+                return Err("bin\\dlss\\nvngx_dlssg.dll is older than 310.1: install the latest full package first".into());
+            }
+            if mult > 2 {
+                fgfix::set_var(root, "LARP_MFG_UNLOCKER", Some("1"))?;
+                w.log("Built-in MFG Unlocker on (LARP_MFG_UNLOCKER = 1).");
+            }
+        }
+        _ => {}
+    }
+    set_settings(root, gen, mult, w)?;
+    Ok(format!("{} set up for {mult}x. Start the game; frames are generated once a save is loaded.", gen.label()))
+}
+
+fn setup_2030(root: &Path, mult: u8, w: &Worker) -> R<()> {
+    let b = bin(root);
+    let back = backup_dir(root, "framegen");
+    let mut installed = read_manifest(root);
+    let mut note = |rel: &str| {
+        if !installed.iter().any(|x| x.eq_ignore_ascii_case(rel)) {
+            installed.push(rel.to_string());
+        }
+    };
+
+    // 1. OptiScaler: the five files larp needs, out of its 7z.
+    let need_opti = OPTI_FILES.iter().any(|(_, dst, hash)| *dst != "OptiScaler.ini" && !sha256_file(&b.join(dst)).is_ok_and(|h| h == *hash))
+        || !b.join("OptiScaler.ini").is_file();
+    let tmp = std::env::temp_dir().join("vi-tools-framegen");
+    fs::create_dir_all(&tmp)?;
+    if need_opti {
+        let p = tmp.join(format!("optiscaler-{OPTI_VERSION}.7z"));
+        w.log(format!("[1/5] Downloading OptiScaler {OPTI_VERSION} from GitHub (about 70 MB) ..."));
+        fetch(OPTI_URL, &p, Some(OPTI_SHA256), OPTI_SIZE, &format!("OptiScaler {OPTI_VERSION}"), w)?;
+        let files = extract_7z(&p, &OPTI_FILES.iter().map(|f| f.0).collect::<Vec<_>>())?;
+        for (src, _, hash) in OPTI_FILES {
+            let data = files.iter().find(|f| f.0 == src).map(|f| &f.1).ok_or(format!("{src} is not in the OptiScaler archive"))?;
+            if sha256(data) != hash {
+                return Err(format!("{src} in the OptiScaler archive has the wrong checksum: nothing copied").into());
+            }
+        }
+        for (src, dst, _) in OPTI_FILES {
+            // The player's own OptiScaler.ini stays if there is one; only its frame generation keys change.
+            if dst == "OptiScaler.ini" && b.join(dst).is_file() {
+                continue;
+            }
+            backup(root, dst, &back)?;
+            fgfix::make_writable(&b.join(dst));
+            let data = &files.iter().find(|f| f.0 == src).unwrap().1;
+            fs::write(b.join(dst), data)?;
+            note(dst);
+            w.log(format!("      {dst}"));
+        }
+    } else {
+        w.log(format!("[1/5] OptiScaler {OPTI_VERSION} is already there."));
+    }
+    let ini = b.join("OptiScaler.ini");
+    let mut text = fgfix::read_text(&ini).unwrap_or_default();
+    for (s, k, v) in OPTI_INI {
+        text = ini_set(&text, s, k, v);
+    }
+    text = ini_set(&text, "XeFG", "InterpolationCount", &(mult.clamp(2, 5) - 1).to_string());
+    // A forced DLSS preset makes surfaces shimmer (FRAME-GENERATION.md, known issues).
+    if ini_get(&text, "DLSS", "RenderPresetOverride").is_some_and(|v| v == "true") {
+        text = ini_set(&text, "DLSS", "RenderPresetOverride", "auto");
+    }
+    fgfix::make_writable(&ini);
+    fs::write(&ini, text)?;
+    w.log(format!("      OptiScaler.ini: DLSS-G in, XeFG out, {mult}x"));
+
+    // 2. MFG Unlocker as winmm.dll.
+    let (src, dst, hash) = MFG_DLL;
+    if sha256_file(&b.join(dst)).is_ok_and(|h| h == hash) {
+        w.log(format!("[2/5] MFG Unlocker {MFG_VERSION} is already there."));
+    } else {
+        let p = tmp.join(format!("mfg-unlocker-{MFG_VERSION}.zip"));
+        w.log(format!("[2/5] Downloading MFG Unlocker {MFG_VERSION} from GitHub (about 5 MB) ..."));
+        fetch(MFG_URL, &p, Some(MFG_SHA256), MFG_SIZE, &format!("MFG Unlocker {MFG_VERSION}"), w)?;
+        let mut zip = zip::ZipArchive::new(File::open(&p)?)?;
+        let mut data = Vec::new();
+        zip.by_name(src)?.read_to_end(&mut data)?;
+        if sha256(&data) != hash {
+            return Err(format!("{src} has the wrong checksum: nothing copied").into());
+        }
+        backup(root, dst, &back)?;
+        fgfix::make_writable(&b.join(dst));
+        fs::write(b.join(dst), data)?;
+        note(dst);
+        w.log(format!("      {dst}"));
+    }
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(root.join(STATE))?;
+    fs::write(manifest(root), installed.join("\r\n") + "\r\n")?;
+
+    // 3. Streamline, where OptiScaler answers.
+    w.log("[3/5] NVIDIA Streamline ...");
+    fgfix::ensure_streamline(root, w)?;
+
+    // 4. Tell larp to use them.
+    fgfix::set_var(root, "LARP_MFG_UNLOCKER", Some("1"))?;
+    fgfix::set_var(root, "LARP_FG_BACKEND", Some("streamline"))?;
+    w.log("[4/5] LARP_MFG_UNLOCKER = 1, LARP_FG_BACKEND = streamline");
+    if back.is_dir() {
+        w.log(format!("      Replaced files backed up to {}", back.display()));
+    }
+    Ok(())
+}
+
+/// The F10 values of the route, in larp's settings.ini; nothing if larp has not started yet.
+fn set_settings(root: &Path, gen: Gen, mult: u8, w: &Worker) -> R<()> {
+    let Some(p) = settings_file(root) else {
+        w.warn("[5/5] No settings.ini yet: start the game once, then set the F10 values here or in the game.");
+        return Ok(());
+    };
+    let text = fs::read_to_string(&p)?;
+    let bom = text.starts_with('\u{feff}');
+    let mut t = text.trim_start_matches('\u{feff}').to_string();
+    t = ini_set(&t, "picture", "upscaler", gen.upscaler());
+    t = ini_set(&t, "picture", "frame_generator", gen.generator());
+    t = ini_set(&t, "picture", "frame_generation", &format!("{mult}x"));
+    if matches!(gen, Gen::Rtx50 | Gen::Rtx40 | Gen::Rtx2030) {
+        t = ini_set(&t, "picture", "reflex", "on");
+    }
+    fs::write(&p, if bom { format!("\u{feff}{t}") } else { t })?;
+    w.log(format!("[5/5] F10: upscaler {}, frame generator {}, {mult}x", gen.upscaler(), gen.generator()));
+    Ok(())
+}
+
+/// Takes the RTX 20/30 route away again: its files go to a backup folder, larp's switches are reset.
+pub fn remove(root: &Path) -> R<String> {
+    if game_running(root) {
+        return Err("larp.exe is running: close the game first".into());
+    }
+    let back = backup_dir(root, "framegen-removed");
+    let mut moved = 0;
+    for rel in read_manifest(root) {
+        let p = bin(root).join(&rel);
+        if p.is_file() {
+            backup(root, &rel, &back)?;
+            fgfix::make_writable(&p);
+            fs::remove_file(&p)?;
+            moved += 1;
+        }
+    }
+    let _ = fs::remove_file(manifest(root));
+    fgfix::set_var(root, "LARP_MFG_UNLOCKER", None)?;
+    fgfix::set_var(root, "LARP_FG_BACKEND", None)?;
+    Ok(format!("Removed {moved} files (kept in {}) and reset LARP_MFG_UNLOCKER and LARP_FG_BACKEND. bin\\streamline stays.", back.display()))
+}
+
+/// The named files out of a 7z archive.
+fn extract_7z(path: &Path, names: &[&str]) -> R<Vec<(String, Vec<u8>)>> {
+    let mut out = Vec::new();
+    let mut r = sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty()).map_err(|e| e.to_string())?;
+    r.for_each_entries(|e, rd| {
+        let name = e.name().replace('\\', "/");
+        if names.contains(&name.as_str()) {
+            let mut buf = Vec::new();
+            std::io::copy(rd, &mut buf)?;
+            out.push((name, buf));
+        } else {
+            // Solid archive: the stream has to be read through anyway.
+            std::io::copy(rd, &mut std::io::sink())?;
+        }
+        Ok(true)
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_generation_from_the_name() {
+        assert_eq!(generation_of("NVIDIA GeForce RTX 5080"), Gen::Rtx50);
+        assert_eq!(generation_of("NVIDIA GeForce RTX 4070"), Gen::Rtx40);
+        assert_eq!(generation_of("NVIDIA GeForce RTX 4060 Laptop GPU"), Gen::Rtx40);
+        assert_eq!(generation_of("NVIDIA GeForce RTX 3080 Ti"), Gen::Rtx2030);
+        assert_eq!(generation_of("NVIDIA GeForce RTX 2060 SUPER"), Gen::Rtx2030);
+        assert_eq!(generation_of("NVIDIA RTX A4000"), Gen::Rtx2030);
+        assert_eq!(generation_of("NVIDIA RTX 4000 Ada Generation"), Gen::Rtx40);
+        assert_eq!(generation_of("NVIDIA RTX PRO 6000 Blackwell Workstation Edition"), Gen::Rtx50);
+        assert_eq!(generation_of("Quadro RTX 5000"), Gen::Rtx2030);
+        assert_eq!(generation_of("NVIDIA GeForce GTX 1080 Ti"), Gen::OlderNvidia);
+        assert_eq!(generation_of("AMD Radeon RX 7900 XTX"), Gen::Unknown);
+    }
+
+    #[test]
+    fn sets_ini_keys_by_section() {
+        let ini = "[Upscalers]\r\n; comment\r\nDx12Upscaler=auto\r\n\r\n[FrameGen]\r\nEnabled=auto\r\n\r\n[XeFG]\r\n";
+        let t = ini_set(ini, "Upscalers", "Dx12Upscaler", "dlss");
+        assert_eq!(ini_get(&t, "Upscalers", "Dx12Upscaler").as_deref(), Some("dlss"));
+        let t = ini_set(&t, "FrameGen", "FGInput", "dlssg");
+        assert!(t.contains("Enabled=auto\r\nFGInput=dlssg\r\n\r\n[XeFG]"));
+        let t = ini_set(&t, "XeFG", "InterpolationCount", "1");
+        assert_eq!(ini_get(&t, "XeFG", "InterpolationCount").as_deref(), Some("1"));
+        assert_eq!(ini_get(&t, "FrameGen", "Dx12Upscaler"), None);
+        let s = ini_set("[picture]\nupscaler = default\nframe_generation = off\n\n[untested]\nx = 1\n", "picture", "frame_generation", "2x");
+        assert!(s.contains("frame_generation = 2x") && s.ends_with("x = 1\n"));
+        let s = ini_set("[picture]\nupscaler = default\n", "picture", "reflex", "on");
+        assert!(s.ends_with("upscaler = default\nreflex = on\n"));
+    }
+}

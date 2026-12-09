@@ -28,7 +28,8 @@ pub fn check() -> Result<Option<Release>, String> {
         return parse_release(&fs::read_to_string(p).map_err(|e| e.to_string())?, CURRENT_VERSION);
     }
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let json = ureq::get(&url)
+    let json = crate::install::agent()
+        .get(&url)
         .set("User-Agent", USER_AGENT)
         .set("Accept", "application/vnd.github+json")
         .call()
@@ -78,7 +79,8 @@ fn is_newer(tag: &str, current: &str) -> bool {
 /// Downloads the release, checks size, file type and SHA-256, then puts it in place of the running
 /// executable. Returns the path to start. `progress` gets values from 0 to 1.
 pub fn install(release: &Release, progress: impl Fn(f32)) -> Result<PathBuf, String> {
-    let response = ureq::get(&release.download).set("User-Agent", USER_AGENT).call().map_err(|e| format!("download failed: {e}"))?;
+    let response = crate::install::agent()
+        .get(&release.download).set("User-Agent", USER_AGENT).call().map_err(|e| format!("download failed: {e}"))?;
     let mut reader = response.into_reader();
     let mut bytes = Vec::with_capacity(release.size as usize);
     let mut chunk = vec![0; 64 * 1024];
