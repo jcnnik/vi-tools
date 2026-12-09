@@ -754,7 +754,7 @@ impl App {
             }
             Action::Shortcut => {
                 let Some(root) = self.root.clone() else { return };
-                self.w.spawn("Desktop shortcut", move |_| install::desktop_shortcut(&root));
+                self.w.spawn("Shortcuts", move |_| install::shortcuts(&root));
             }
             Action::PickRoot => {
                 if let Some(d) = pick_folder() {
@@ -1368,11 +1368,11 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("Desktop shortcut").font(semibold(16.0)).color(TEXT));
-                        ui.label(RichText::new("\"GTA 6\" on your desktop starts the game through bin\\launch.ps1. Put a gta6.ico in the Larp folder to give it that icon.").color(MUTED));
+                        ui.label(RichText::new("Shortcuts").font(semibold(16.0)).color(TEXT));
+                        ui.label(RichText::new("\"GTA 6\" on your desktop and in the Start menu starts the game through bin\\launch.ps1. Put a gta6.ico in the Larp folder to give it that icon.").color(MUTED));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(secondary("Add desktop shortcut")).clicked() {
+                        if ui.add(secondary("Add shortcuts")).clicked() {
                             act.push(Action::Shortcut);
                         }
                     });

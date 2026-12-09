@@ -475,13 +475,14 @@ fn shortcut_args(root: &Path) -> String {
     format!("/c powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\" || pause", root.join("bin").join("launch.ps1").display())
 }
 
-/// Puts "GTA 6.lnk" on the desktop. Its icon is gta6.ico from the Larp folder if the player put one
-/// there (larp ships none and its exe has no icon), else the icon of VI Tools.
+/// Puts "GTA 6.lnk" on the desktop and in the Start menu's Programs. Its icon is gta6.ico from the
+/// Larp folder if the player put one there (larp ships none and its exe has no icon), else the icon
+/// of VI Tools.
 #[cfg(windows)]
-pub fn desktop_shortcut(root: &Path) -> R<String> {
+pub fn shortcuts(root: &Path) -> R<String> {
     use windows::core::{Interface, HSTRING};
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
-    use windows::Win32::UI::Shell::{FOLDERID_Desktop, IShellLinkW, SHGetKnownFolderPath, ShellLink, KF_FLAG_DEFAULT};
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs, IShellLinkW, SHGetKnownFolderPath, ShellLink, KF_FLAG_DEFAULT};
 
     let ico = root.join("gta6.ico");
     let icon = if ico.is_file() { ico } else { std::env::current_exe()? };
@@ -489,23 +490,28 @@ pub fn desktop_shortcut(root: &Path) -> R<String> {
     unsafe {
         // A worker thread of its own: COM stays initialized until the thread ends.
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let p = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None)?;
-        let desktop = PathBuf::from(p.to_string()?);
-        CoTaskMemFree(Some(p.0 as _));
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         link.SetPath(&HSTRING::from(cmd))?;
         link.SetArguments(&HSTRING::from(shortcut_args(root)))?;
         link.SetWorkingDirectory(&HSTRING::from(root.as_os_str()))?;
         link.SetIconLocation(&HSTRING::from(icon.as_os_str()), 0)?;
         link.SetDescription(&HSTRING::from("Start GTA 6 with larp"))?;
-        let file = desktop.join("GTA 6.lnk");
-        link.cast::<IPersistFile>()?.Save(&HSTRING::from(file.as_os_str()), true)?;
-        Ok(format!("{} made", file.display()))
+        let save = link.cast::<IPersistFile>()?;
+        let mut made = Vec::new();
+        for id in [FOLDERID_Desktop, FOLDERID_Programs] {
+            let p = SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None)?;
+            let dir = PathBuf::from(p.to_string()?);
+            CoTaskMemFree(Some(p.0 as _));
+            let file = dir.join("GTA 6.lnk");
+            save.Save(&HSTRING::from(file.as_os_str()), true)?;
+            made.push(file.display().to_string());
+        }
+        Ok(format!("made {}", made.join(" and ")))
     }
 }
 
 #[cfg(not(windows))]
-pub fn desktop_shortcut(_: &Path) -> R<String> {
+pub fn shortcuts(_: &Path) -> R<String> {
     Err("Windows only".into())
 }
 
