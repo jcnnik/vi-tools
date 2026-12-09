@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/icon.png" width="96" alt="VI Tools icon"></p>
+
 # VI Tools
 
 VI Tools keeps a [LarpCity](https://github.com/larpcity/larp) folder up to date and set up. It installs LarpCity releases for your graphics card, sets the NVIDIA driver profile of `larp.exe` and switches DLSS frame generation between larp's own NGX path and NVIDIA Streamline.

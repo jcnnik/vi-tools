@@ -36,7 +36,8 @@ pub fn run(root: Option<PathBuf>) -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("VI Tools")
             .with_inner_size([1080.0, 720.0])
-            .with_min_inner_size([820.0, 540.0]),
+            .with_min_inner_size([820.0, 540.0])
+            .with_icon(Arc::new(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("bundled icon is a valid PNG"))),
         ..Default::default()
     };
     eframe::run_native(
