@@ -288,6 +288,7 @@ enum Action {
     FgRemove,
     SaveGameDir,
     PickGameDir,
+    Shortcut,
     PickRoot,
     UseRoot,
     ToggleLog,
@@ -750,6 +751,10 @@ impl App {
                 if let Some(d) = pick_folder() {
                     self.game_input = d.display().to_string();
                 }
+            }
+            Action::Shortcut => {
+                let Some(root) = self.root.clone() else { return };
+                self.w.spawn("Desktop shortcut", move |_| install::desktop_shortcut(&root));
             }
             Action::PickRoot => {
                 if let Some(d) = pick_folder() {
@@ -1357,6 +1362,23 @@ impl App {
                 }
             });
         });
+        if cfg!(windows) {
+            ui.add_space(12.0);
+            card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Desktop shortcut").font(semibold(16.0)).color(TEXT));
+                        ui.label(RichText::new("\"GTA 6\" on your desktop starts the game through bin\\launch.ps1. Put a gta6.ico in the Larp folder to give it that icon.").color(MUTED));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(secondary("Add desktop shortcut")).clicked() {
+                            act.push(Action::Shortcut);
+                        }
+                    });
+                });
+            });
+        }
     }
 
     fn no_root(&mut self, ui: &mut egui::Ui, act: &mut Vec<Action>) {

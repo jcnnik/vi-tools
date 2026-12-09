@@ -470,9 +470,57 @@ pub fn set_game_dir(root: &Path, d: &str) -> R<String> {
     Ok(d.to_string())
 }
 
+/// The command line the shortcut runs: launch.ps1 as series-x.cmd starts it, the window stays open only on an error.
+fn shortcut_args(root: &Path) -> String {
+    format!("/c powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\" || pause", root.join("bin").join("launch.ps1").display())
+}
+
+/// Puts "GTA 6.lnk" on the desktop. Its icon is gta6.ico from the Larp folder if the player put one
+/// there (larp ships none and its exe has no icon), else the icon of VI Tools.
+#[cfg(windows)]
+pub fn desktop_shortcut(root: &Path) -> R<String> {
+    use windows::core::{Interface, HSTRING};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, IShellLinkW, SHGetKnownFolderPath, ShellLink, KF_FLAG_DEFAULT};
+
+    let ico = root.join("gta6.ico");
+    let icon = if ico.is_file() { ico } else { std::env::current_exe()? };
+    let cmd = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
+    unsafe {
+        // A worker thread of its own: COM stays initialized until the thread ends.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let p = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None)?;
+        let desktop = PathBuf::from(p.to_string()?);
+        CoTaskMemFree(Some(p.0 as _));
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.SetPath(&HSTRING::from(cmd))?;
+        link.SetArguments(&HSTRING::from(shortcut_args(root)))?;
+        link.SetWorkingDirectory(&HSTRING::from(root.as_os_str()))?;
+        link.SetIconLocation(&HSTRING::from(icon.as_os_str()), 0)?;
+        link.SetDescription(&HSTRING::from("Start GTA 6 with larp"))?;
+        let file = desktop.join("GTA 6.lnk");
+        link.cast::<IPersistFile>()?.Save(&HSTRING::from(file.as_os_str()), true)?;
+        Ok(format!("{} made", file.display()))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn desktop_shortcut(_: &Path) -> R<String> {
+    Err("Windows only".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn shortcut_runs_launch_ps1() {
+        assert_eq!(
+            shortcut_args(Path::new(r"E:\GTA-VI\Larp")),
+            r#"/c powershell -NoProfile -ExecutionPolicy Bypass -File "E:\GTA-VI\Larp\bin\launch.ps1" || pause"#
+        );
+    }
 
     #[test]
     fn classifies_assets() {

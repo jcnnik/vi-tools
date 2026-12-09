@@ -26,7 +26,7 @@ winresource = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 rfd = "0.18"
-windows = { version = "0.62", features = ["Win32_Graphics_Dxgi"] }
+windows = { version = "0.62", features = ["Win32_Graphics_Dxgi", "Win32_System_Com", "Win32_UI_Shell"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
