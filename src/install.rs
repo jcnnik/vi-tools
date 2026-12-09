@@ -13,6 +13,8 @@ use zip::ZipArchive;
 use crate::task::{Throttle, Worker, R};
 
 pub const REPO: &str = "larpcity/larp";
+/// Gitea mirror of REPO's releases, used when GitHub cannot be reached.
+pub const MIRROR: &str = "git.gtahub.st/gamingwithhomie69/larpcity";
 pub const UA: &str = concat!("vi-tools/", env!("CARGO_PKG_VERSION"));
 /// Where installed zips and backups are kept. The name predates VI Tools and stays for existing folders.
 pub const STATE: &str = ".larp-updater";
@@ -26,6 +28,8 @@ pub struct Release {
     pub draft: bool,
     pub published_at: Option<String>,
     pub body: Option<String>,
+    #[serde(default)]
+    pub html_url: String,
     pub assets: Vec<Asset>,
 }
 
@@ -148,19 +152,51 @@ pub fn fetch_releases() -> R<Vec<Release>> {
     if let Some(p) = std::env::var_os("LARP_UPDATER_RELEASES") {
         return Ok(serde_json::from_slice(&fs::read(p)?)?);
     }
+    let github = format!("https://api.github.com/repos/{REPO}/releases?per_page=100");
+    // Gitea serves at most 50 per page.
+    let (host, repo) = MIRROR.split_once('/').unwrap();
+    let mirror = format!("https://{host}/api/v1/repos/{repo}/releases?limit=50");
+    let mut all = fetch_pages(&github, 100).or_else(|e| {
+        fetch_pages(&mirror, 50).map_err(|m| format!("GitHub: {e}; mirror {MIRROR}: {m}"))
+    })?;
+    all.sort_by(|a, b| b.published_at.cmp(&a.published_at));
+    Ok(all)
+}
+
+fn fetch_pages(url: &str, per_page: usize) -> R<Vec<Release>> {
     let mut all = Vec::new();
     for page in 1.. {
-        let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=100&page={page}");
-        let v: Vec<Release> =
-            agent().get(&url).set("User-Agent", UA).set("Accept", "application/vnd.github+json").call()?.into_json()?;
+        let v: Vec<Release> = agent()
+            .get(&format!("{url}&page={page}"))
+            .set("User-Agent", UA)
+            .set("Accept", "application/vnd.github+json")
+            .call()?
+            .into_json()?;
         let n = v.len();
         all.extend(v);
-        if n < 100 {
+        if n < per_page {
             break;
         }
     }
-    all.sort_by(|a, b| b.published_at.cmp(&a.published_at));
     Ok(all)
+}
+
+/// The asset's SHA-256: GitHub's digest, else its line in the release's SHA256SUMS.txt (the mirror
+/// has no digests).
+fn asset_sha256(r: &Release, a: &Asset) -> Option<String> {
+    if let Some(d) = a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")) {
+        return Some(d.to_string());
+    }
+    let sums = r.assets.iter().find(|s| s.name == "SHA256SUMS.txt")?;
+    let text = agent().get(&sums.browser_download_url).set("User-Agent", UA).call().ok()?.into_string().ok()?;
+    sum_for(&text, &a.name)
+}
+
+fn sum_for(sums: &str, name: &str) -> Option<String> {
+    sums.lines().find_map(|l| {
+        let (hash, file) = l.trim().split_once(char::is_whitespace)?;
+        (file.trim().trim_start_matches('*') == name).then(|| hash.to_string())
+    })
 }
 
 pub fn sha256_file(p: &Path) -> R<String> {
@@ -214,14 +250,24 @@ pub fn fetch(url: &str, dest: &Path, want: Option<&str>, size: u64, label: &str,
     Ok(())
 }
 
-fn download(a: &Asset, dest: &Path, w: &Worker) -> R<()> {
-    let want = a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:"));
-    fetch(&a.browser_download_url, dest, want, a.size, &a.name, w)
+/// Downloads from where the release list came from; a failed GitHub download is tried again from the
+/// mirror, checked against GitHub's digest.
+fn download(r: &Release, a: &Asset, dest: &Path, w: &Worker) -> R<()> {
+    let want = asset_sha256(r, a);
+    let res = fetch(&a.browser_download_url, dest, want.as_deref(), a.size, &a.name, w);
+    match res {
+        Err(e) if a.browser_download_url.starts_with("https://github.com/") => {
+            w.warn(format!("{}: GitHub download failed ({e}), trying the mirror {MIRROR}.", a.name));
+            let url = format!("https://{MIRROR}/releases/download/{}/{}", r.tag_name, a.name);
+            fetch(&url, dest, want.as_deref(), a.size, &a.name, w)
+        }
+        res => res,
+    }
 }
 
 /// The zip of the installed version, opened on first use: tells which files the player changed.
 struct Base<'a> {
-    asset: Option<&'a Asset>,
+    asset: Option<(&'a Release, &'a Asset)>,
     dir: PathBuf,
     zip: Option<Option<ZipArchive<File>>>,
     w: &'a Worker,
@@ -231,10 +277,10 @@ impl Base<'_> {
     fn get(&mut self, rel: &str) -> Option<Vec<u8>> {
         if self.zip.is_none() {
             let w = self.w;
-            self.zip = Some(self.asset.and_then(|a| {
+            self.zip = Some(self.asset.and_then(|(r, a)| {
                 let p = self.dir.join(&a.name);
                 w.log(format!("Downloading the installed version to compare ({}) ...", a.name));
-                match download(a, &p, w).and_then(|_| Ok(ZipArchive::new(File::open(&p)?)?)) {
+                match download(r, a, &p, w).and_then(|_| Ok(ZipArchive::new(File::open(&p)?)?)) {
                     Ok(z) => Some(z),
                     Err(e) => {
                         w.warn(format!("Cannot compare: {e}"));
@@ -278,16 +324,13 @@ pub fn install(root: &Path, all: &[Release], rel: &Release, gpu: Gpu, installed:
     let state = root.join(STATE);
     fs::create_dir_all(&state)?;
     let zip_path = state.join(&new_asset.name);
-    download(new_asset, &zip_path, w)?;
+    download(rel, new_asset, &zip_path, w)?;
 
     // Prefer whichever zip of the installed version is still cached.
     let base_asset = installed.and_then(|t| all.iter().find(|r| r.tag_name == t)).and_then(|r| {
         let (u, f) = (asset(r, gpu, false), asset(r, gpu, true));
-        if f.is_some_and(|f| state.join(&f.name).is_file()) {
-            f
-        } else {
-            u.or(f)
-        }
+        let a = if f.is_some_and(|f| state.join(&f.name).is_file()) { f } else { u.or(f) };
+        a.map(|a| (r, a))
     });
     let mut base = Base { asset: base_asset, dir: state.clone(), zip: None, w };
 
@@ -742,6 +785,13 @@ mod tests {
     }
 
     #[test]
+    fn reads_sha256sums() {
+        let s = "BC00  larp-v1.3.1-windows-FULL.zip\r\n592E  larp-v1.3.1-windows-UPDATE.zip\n3791  larp.exe (inside both zips)\n";
+        assert_eq!(sum_for(s, "larp-v1.3.1-windows-UPDATE.zip").as_deref(), Some("592E"));
+        assert_eq!(sum_for(s, "larp.exe"), None);
+    }
+
+    #[test]
     fn reads_tag() {
         assert_eq!(parse_tag("LarpCity v1.3.0-rc.1 - Windows NVIDIA (UPDATE)").as_deref(), Some("v1.3.0-rc.1"));
         assert_eq!(parse_tag("LARP v1.2.3").as_deref(), Some("v1.2.3"));
@@ -814,7 +864,7 @@ mod tests {
             }
             z.finish().unwrap();
             let asset = Asset { name, size: fs::metadata(&p).unwrap().len(), browser_download_url: "http://invalid/".into(), digest: Some(format!("sha256:{}", sha256_file(&p).unwrap())) };
-            (Release { tag_name: tag.into(), name: None, prerelease: false, draft: false, published_at: Some(date.into()), body: None, assets: vec![asset] }, p)
+            (Release { tag_name: tag.into(), name: None, prerelease: false, draft: false, published_at: Some(date.into()), body: None, html_url: String::new(), assets: vec![asset] }, p)
         };
         let (r131, z131) = mk("v1.3.1", "2026-12-01", files_131);
         let (r130, z130) = mk("v1.3.0", "2026-11-01", files_130);

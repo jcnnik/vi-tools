@@ -496,7 +496,9 @@ impl App {
                 Event::Log(l, s) => self.log(l, s),
                 Event::Progress(p) => self.progress = p,
                 Event::Releases(Ok(v)) => {
-                    self.log(Level::Info, format!("Loaded {} releases from github.com/{}.", v.len(), install::REPO));
+                    let from_mirror = v.first().is_some_and(|r| r.html_url.contains(install::MIRROR));
+                    let src = if from_mirror { install::MIRROR.to_owned() } else { format!("github.com/{}", install::REPO) };
+                    self.log(Level::Info, format!("Loaded {} releases from {src}.", v.len()));
                     self.releases = Some(Arc::new(v));
                     self.preselect();
                 }
@@ -616,7 +618,7 @@ impl App {
         let card = self.gpu.map_or("this graphics card", Gpu::label);
         match self.versions() {
             Versions::Loading => (Tone::Quiet, "Checking GitHub".into()),
-            Versions::Failed => (Tone::Bad, "GitHub unreachable".into()),
+            Versions::Failed => (Tone::Bad, "GitHub and mirror unreachable".into()),
             Versions::None if self.gpu.is_none() => (Tone::Warn, "Graphics card not detected".into()),
             Versions::None => (Tone::Warn, format!("No releases for {card}")),
             Versions::Current => (Tone::Good, "Up to date".into()),
@@ -1151,7 +1153,11 @@ impl App {
                             act.push(Action::Full(use_full));
                             act.push(Action::AskInstall);
                         }
-                        ui.hyperlink_to(RichText::new("GitHub").color(MUTED), format!("https://github.com/{}/releases/tag/{}", install::REPO, r.tag_name));
+                        if r.html_url.contains(install::MIRROR) {
+                            ui.hyperlink_to(RichText::new("Mirror").color(MUTED), &r.html_url);
+                        } else {
+                            ui.hyperlink_to(RichText::new("GitHub").color(MUTED), format!("https://github.com/{}/releases/tag/{}", install::REPO, r.tag_name));
+                        }
                     });
                 });
                 ui.label(

@@ -10,7 +10,7 @@ It is a single Windows executable with nothing else to install. VI Tools is not 
 
 ## Features
 
-- **Releases.** Lists the LarpCity releases for your card (NVIDIA, AMD, Intel Arc), shows which one is installed and installs the update or full package. Saves, cache, settings and `user.ps1` are never touched. Every replaced file goes to `.larp-updater\backup`, and scripts you edited are merged with the new version. Downloads are checked against the SHA-256 GitHub publishes.
+- **Releases.** Lists the LarpCity releases for your card (NVIDIA, AMD, Intel Arc), shows which one is installed and installs the update or full package. Saves, cache, settings and `user.ps1` are never touched. Every replaced file goes to `.larp-updater\backup`, and scripts you edited are merged with the new version. Downloads are checked against the SHA-256 GitHub publishes. When GitHub cannot be reached, the list and the downloads come from the mirror at [git.gtahub.st/gamingwithhomie69/larpcity](https://git.gtahub.st/gamingwithhomie69/larpcity), checked against the release's `SHA256SUMS.txt` where it has one.
 - **NVIDIA profile.** Reads and sets the driver's shader heap for `larp.exe` (setting `0x001ABC0F`, 1024 or 2048 MiB), which prevents the `0x887A0005` crash. It works the same way as `larp.exe nv-profile`, in the profile `Larp (shader heap)`. G-SYNC for `larp.exe` can be turned off and back on. Writing needs administrator rights, and Windows asks once per change.
 - **Frame generation for your card.** Detects the card and sets up what LarpCity's `FRAME-GENERATION.md` describes for it:
   - RTX 50: DLSS frame generation 2x to 6x as it is.
@@ -31,7 +31,7 @@ It is a single Windows executable with nothing else to install. VI Tools is not 
 
 Windows SmartScreen may warn on the first start because the program is not signed: click "More info", then "Run anyway".
 
-VI Tools talks to `api.github.com` and downloads release files from GitHub (LarpCity, VI Tools itself, and for frame generation NVIDIA Streamline, OptiScaler and MFG Unlocker). No other data is sent. OptiScaler and MFG Unlocker are third-party tools under their own licences; MFG Unlocker's DLL is not signed.
+VI Tools talks to `api.github.com` (or the `git.gtahub.st` mirror for LarpCity releases when GitHub is down) and downloads release files from GitHub (LarpCity, VI Tools itself, and for frame generation NVIDIA Streamline, OptiScaler and MFG Unlocker). No other data is sent. OptiScaler and MFG Unlocker are third-party tools under their own licences; MFG Unlocker's DLL is not signed.
 
 ## Building
 
