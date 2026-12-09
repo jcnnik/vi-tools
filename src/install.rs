@@ -257,6 +257,15 @@ pub fn full_by_default(root: &Path) -> bool {
 
 /// Installs `rel` (its FULL zip if `full`) into root. `installed` is the tag in BUILD.txt.
 pub fn install(root: &Path, all: &[Release], rel: &Release, gpu: Gpu, installed: Option<&str>, full: bool, w: &Worker) -> R<String> {
+    // An update package only carries what changed since the release before it: going back, it
+    // would leave the newer version's files in place. A downgrade takes the full package.
+    let downgrade = is_older(all, &rel.tag_name, installed);
+    let full = if downgrade && !full && asset(rel, gpu, true).is_some() {
+        w.log("Going back to an older version: installing its full package.");
+        true
+    } else {
+        full
+    };
     let new_asset = asset(rel, gpu, full).ok_or("this package does not exist for this graphics card")?;
 
     // A running exe cannot be opened for writing on Windows (error 32, sharing violation).
@@ -291,12 +300,31 @@ pub fn install(root: &Path, all: &[Release], rel: &Release, gpu: Gpu, installed:
         backup = state.join("backup").join(format!("{from}_to_{}_{n}", rel.tag_name));
     }
     w.log(format!("Unpacking {} ...", new_asset.name));
-    let s = apply(root, &zip_path, &mut base, &backup, w)?;
+    let mut s = apply(root, &zip_path, &mut base, &backup, w)?;
 
-    // Keep only the installed zip: it is the comparison for the next update.
+    // Going back: files that installs of newer versions added and this version does not have.
+    if downgrade {
+        for rel_path in added_by_newer(root, all, &rel.tag_name) {
+            if s.seen.contains(&rel_path) || is_protected(&rel_path) {
+                continue;
+            }
+            let p = root.join(&rel_path);
+            if p.is_file() {
+                let dst = backup.join(&rel_path);
+                fs::create_dir_all(dst.parent().unwrap())?;
+                fs::copy(&p, &dst)?;
+                fs::remove_file(&p)?;
+                s.removed += 1;
+            }
+        }
+    }
+    write_journal(&backup, from, &rel.tag_name, full, &s.added_files)?;
+
+    // Keep only the installed zip: it is the comparison for the next update. Other state files
+    // (framegen.txt, backups) stay.
     for e in fs::read_dir(&state)?.flatten() {
         let p = e.path();
-        if p.is_file() && p != zip_path {
+        if p.is_file() && p != zip_path && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip")) {
             let _ = fs::remove_file(p);
         }
     }
@@ -314,8 +342,13 @@ pub fn install(root: &Path, all: &[Release], rel: &Release, gpu: Gpu, installed:
             w.log(format!("  {m}"));
         }
     }
-    if backup.exists() {
-        w.log(format!("Backup of the replaced files: {}", backup.display()));
+    w.log(format!("Backup for a rollback: {}", backup.display()));
+    let back = crate::fgfix::user_lines_into_launch(root)?;
+    if !back.is_empty() {
+        w.ok("This version's launch.ps1 does not read user.ps1, so your lines from it are now in bin\\launch.ps1:");
+        for l in &back {
+            w.log(format!("  {l}"));
+        }
     }
     if let Ok(b) = fs::read_to_string(root.join("BUILD.txt")) {
         if let Some(l) = b.lines().find(|l| l.starts_with("Shader Cache Impact")) {
@@ -334,6 +367,10 @@ struct Summary {
     kept: Vec<String>,
     /// Own launch.ps1 lines moved into user.ps1.
     moved: Vec<String>,
+    /// Files the package added (none there before): a rollback takes them away again.
+    added_files: Vec<String>,
+    /// Every file of the package, by its path below Larp\.
+    seen: HashSet<String>,
 }
 
 /// Writes the zip's Larp\ files into root. A file both you and the new version changed that could
@@ -376,6 +413,7 @@ fn apply(root: &Path, zip_path: &Path, base: &mut Base, backup: &Path, w: &Worke
         let Ok(local) = fs::read(root.join(&rel)) else {
             write(&rel, &new)?;
             s.added += 1;
+            s.added_files.push(rel);
             continue;
         };
         if local == new {
@@ -452,7 +490,166 @@ fn apply(root: &Path, zip_path: &Path, base: &mut Base, backup: &Path, w: &Worke
             }
         }
     }
+    s.seen = seen;
     Ok(s)
+}
+
+/// Whether `tag` is older than the installed version, by release date.
+pub fn is_older(all: &[Release], tag: &str, installed: Option<&str>) -> bool {
+    let pos = |t: &str| all.iter().position(|r| r.tag_name == t);
+    matches!((pos(tag), installed.and_then(pos)), (Some(a), Some(b)) if a > b)
+}
+
+const JOURNAL: &str = "install.txt";
+const ADDED: &str = "added.txt";
+const RESTORED: &str = ".restored";
+const ROLLED_BACK: &str = "_rolled_back_to_";
+
+/// Notes in the backup folder of an install what it went from and to and which files it added.
+fn write_journal(dir: &Path, from: &str, to: &str, full: bool, added: &[String]) -> R<()> {
+    fs::create_dir_all(dir)?;
+    fs::write(dir.join(JOURNAL), format!("from = {from}\r\nto = {to}\r\npackage = {}\r\n", if full { "full" } else { "update" }))?;
+    fs::write(dir.join(ADDED), added.iter().map(|a| format!("{a}\r\n")).collect::<String>())?;
+    Ok(())
+}
+
+/// An install that can be taken back: its backup folder, and the versions it went from and to.
+#[derive(Clone, Debug)]
+pub struct Rollback {
+    pub dir: PathBuf,
+    pub from: String,
+    pub to: String,
+    /// It recorded the files it added (VI Tools 0.4 and later), so those can go again.
+    pub complete: bool,
+}
+
+/// The install backups, newest first, without those already rolled back.
+fn installs(root: &Path) -> Vec<Rollback> {
+    let mut v: Vec<(std::time::SystemTime, Rollback)> = fs::read_dir(root.join(STATE).join("backup"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let dir = e.path();
+            let name = dir.file_name()?.to_string_lossy().into_owned();
+            // Used backups, and the copies a rollback keeps of the version it took back.
+            if !dir.is_dir() || name.ends_with(RESTORED) || name.contains(ROLLED_BACK) {
+                return None;
+            }
+            let journal = fs::read_to_string(dir.join(JOURNAL)).ok();
+            let get = |k: &str| journal.as_deref().and_then(|j| j.lines().find_map(|l| l.split_once('=').filter(|(a, _)| a.trim() == k).map(|(_, b)| b.trim().to_string())));
+            let (from, to) = match (get("from"), get("to")) {
+                (Some(f), Some(t)) => (f, t),
+                _ => {
+                    // Backups of earlier versions: only the folder name, "<from>_to_<to>[_n]".
+                    let (f, t) = name.split_once("_to_")?;
+                    let t = t.rsplit_once('_').filter(|(_, n)| n.chars().all(|c| c.is_ascii_digit())).map_or(t, |(t, _)| t);
+                    (f.to_string(), t.to_string())
+                }
+            };
+            let when = e.metadata().and_then(|m| m.modified()).ok()?;
+            Some((when, Rollback { complete: dir.join(ADDED).is_file(), dir, from, to }))
+        })
+        .collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.0));
+    v.into_iter().map(|(_, r)| r).collect()
+}
+
+/// The last install, if it is the one in place now and the version before it is known.
+pub fn last_install(root: &Path) -> Option<Rollback> {
+    let installed = installed_tag(root)?;
+    installs(root).into_iter().next().filter(|r| r.to == installed && r.from != "unknown")
+}
+
+/// Files that installs of versions newer than `tag` added.
+fn added_by_newer(root: &Path, all: &[Release], tag: &str) -> Vec<String> {
+    let pos = |t: &str| all.iter().position(|r| r.tag_name == t);
+    let Some(target) = pos(tag) else { return Vec::new() };
+    installs(root)
+        .into_iter()
+        .filter(|r| pos(&r.to).is_some_and(|p| p < target))
+        .flat_map(|r| fs::read_to_string(r.dir.join(ADDED)).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect::<Vec<_>>())
+        .collect()
+}
+
+/// Every file below `dir`, by its path relative to it with forward slashes.
+fn files_below(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(r) = p.strip_prefix(dir) {
+                out.push(r.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    out
+}
+
+/// Takes the last install back: the files it replaced come back, the files it added go, and the
+/// version in place now is kept in a backup of its own. The backup used is marked, so the next
+/// rollback goes one install further back.
+pub fn roll_back(root: &Path, w: &Worker) -> R<String> {
+    if let Err(e) = fs::OpenOptions::new().write(true).open(root.join("bin").join("larp.exe")) {
+        if e.raw_os_error() == Some(32) {
+            return Err("larp.exe is still running: close the game first".into());
+        }
+    }
+    let r = last_install(root).ok_or("there is no install to roll back")?;
+    let keep = root.join(STATE).join("backup").join(format!("{}{ROLLED_BACK}{}", r.to, r.from));
+    let save = |rel: &str| -> R<()> {
+        let src = root.join(rel);
+        if src.is_file() {
+            let dst = keep.join(rel);
+            fs::create_dir_all(dst.parent().unwrap())?;
+            fs::copy(&src, &dst)?;
+        }
+        Ok(())
+    };
+    let mut restored = 0;
+    for rel in files_below(&r.dir) {
+        if rel == JOURNAL || rel == ADDED {
+            continue;
+        }
+        save(&rel)?;
+        let dst = root.join(&rel);
+        fs::create_dir_all(dst.parent().unwrap())?;
+        crate::fgfix::make_writable(&dst);
+        fs::copy(r.dir.join(&rel), &dst)?;
+        // A copy keeps the old time stamp, and BUILD.txt against TEST-BUILD.txt goes by it.
+        if let Ok(f) = fs::OpenOptions::new().write(true).open(&dst) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+        restored += 1;
+    }
+    let mut removed = 0;
+    for rel in fs::read_to_string(r.dir.join(ADDED)).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if is_protected(rel) {
+            continue;
+        }
+        let p = root.join(rel);
+        if p.is_file() {
+            save(rel)?;
+            crate::fgfix::make_writable(&p);
+            fs::remove_file(&p)?;
+            removed += 1;
+        }
+    }
+    let mut done = r.dir.clone().into_os_string();
+    done.push(RESTORED);
+    fs::rename(&r.dir, PathBuf::from(done))?;
+    w.ok(format!("{restored} files restored, {removed} files of {} removed.", r.to));
+    if !r.complete {
+        w.warn(format!("This backup is from before VI Tools 0.4 and does not list the files {} added; they stay.", r.to));
+    }
+    w.log(format!("The rolled back version is kept in {}", keep.display()));
+    for l in crate::fgfix::user_lines_into_launch(root)? {
+        w.log(format!("  moved back into bin\\launch.ps1: {l}"));
+    }
+    Ok(format!("rolled back from {} to {}", r.to, r.from))
 }
 
 /// The folder game-dir.txt names, and whether the game's exe is in it.
@@ -586,4 +783,94 @@ mod tests {
         let m = diffy::merge(base, mine, new).unwrap();
         assert!(m.contains("'xbox'") && m.contains("streamline") && m.contains("Write-Warning") && !m.contains("throw"));
     }
+
+    /// A Larp folder of v1.3.0, cached FULL zips of v1.3.0 and v1.3.1, then: update, roll back,
+    /// update again, downgrade.
+    #[test]
+    fn rolls_back_and_downgrades() {
+        use std::io::Write;
+        let d = std::env::temp_dir().join(format!("vi-tools-rollback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let root = d.join("Larp");
+        let state = root.join(STATE);
+        fs::create_dir_all(&state).unwrap();
+        let old_launch = "$x = 1\nGet-ChildItem env:LARP_* | Remove-Item\n$env:LARP_PROMPTS = 'xbox'\n& larp.exe\n";
+        let base_launch = "$x = 1\nGet-ChildItem env:LARP_* | Remove-Item\n& larp.exe\n";
+        let new_launch = "$x = 1\nGet-ChildItem env:LARP_* | Remove-Item\n. $PSScriptRoot\\..\\user.ps1\n& larp.exe\n";
+        let files_130: &[(&str, &str)] = &[("BUILD.txt", "LarpCity v1.3.0 - Windows NVIDIA"), ("bin/larp.exe", "exe 1"), ("bin/launch.ps1", base_launch), ("bin/old.dll", "old")];
+        let files_131: &[(&str, &str)] = &[("BUILD.txt", "LarpCity v1.3.1 - Windows NVIDIA"), ("bin/larp.exe", "exe 2"), ("bin/launch.ps1", new_launch), ("bin/old.dll", "old"), ("bin/new.dll", "new")];
+        for (rel, t) in files_130 {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, if *rel == "bin/launch.ps1" { old_launch } else { t }).unwrap();
+        }
+        let mk = |tag: &str, date: &str, files: &[(&str, &str)]| {
+            let name = format!("larp-{tag}-windows-nvidia-FULL.zip");
+            let p = state.join(&name);
+            let mut z = zip::ZipWriter::new(File::create(&p).unwrap());
+            for (rel, t) in files {
+                z.start_file(format!("Larp/{rel}"), zip::write::SimpleFileOptions::default()).unwrap();
+                z.write_all(t.as_bytes()).unwrap();
+            }
+            z.finish().unwrap();
+            let asset = Asset { name, size: fs::metadata(&p).unwrap().len(), browser_download_url: "http://invalid/".into(), digest: Some(format!("sha256:{}", sha256_file(&p).unwrap())) };
+            (Release { tag_name: tag.into(), name: None, prerelease: false, draft: false, published_at: Some(date.into()), body: None, assets: vec![asset] }, p)
+        };
+        let (r131, z131) = mk("v1.3.1", "2026-12-01", files_131);
+        let (r130, z130) = mk("v1.3.0", "2026-11-01", files_130);
+        let all = vec![r131, r130];
+        let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
+        let read = |rel: &str| fs::read_to_string(root.join(rel)).unwrap_or_default();
+        // The cleanup after an install keeps only the installed zip; the test needs both.
+        let z131_bytes = fs::read(&z131).unwrap();
+        let z130_bytes = fs::read(&z130).unwrap();
+        let restore_zips = || {
+            fs::write(&z131, &z131_bytes).unwrap();
+            fs::write(&z130, &z130_bytes).unwrap();
+        };
+
+        // Update: new.dll added, the PROMPTS line moved into user.ps1, a journal written.
+        install(&root, &all, &all[0], Gpu::Nvidia, Some("v1.3.0"), true, &w).unwrap();
+        assert_eq!(installed_tag(&root).as_deref(), Some("v1.3.1"));
+        assert!(root.join("bin/new.dll").is_file());
+        assert!(read("user.ps1").contains("LARP_PROMPTS = 'xbox'"));
+        let r = last_install(&root).unwrap();
+        assert_eq!((r.from.as_str(), r.to.as_str(), r.complete), ("v1.3.0", "v1.3.1", true));
+
+        // Roll back: v1.3.0's files are back, new.dll is gone, the next rollback has nothing.
+        fs::write(state.join("framegen.txt"), "x").unwrap();
+        roll_back(&root, &w).unwrap();
+        assert_eq!(installed_tag(&root).as_deref(), Some("v1.3.0"));
+        assert!(!root.join("bin/new.dll").exists());
+        assert_eq!(read("bin/launch.ps1"), old_launch);
+        assert!(last_install(&root).is_none());
+        assert!(state.join("framegen.txt").is_file(), "the install cleanup kept framegen.txt");
+
+        // Update again, then install v1.3.0 as a downgrade: its full package, new.dll removed,
+        // and the user.ps1 line back in launch.ps1.
+        restore_zips();
+        install(&root, &all, &all[0], Gpu::Nvidia, Some("v1.3.0"), true, &w).unwrap();
+        assert!(is_older(&all, "v1.3.0", Some("v1.3.1")));
+        restore_zips();
+        install(&root, &all, &all[1], Gpu::Nvidia, Some("v1.3.1"), false, &w).unwrap();
+        assert_eq!(installed_tag(&root).as_deref(), Some("v1.3.0"));
+        assert!(!root.join("bin/new.dll").exists());
+        assert!(root.join("bin/old.dll").is_file());
+        let l = read("bin/launch.ps1");
+        assert!(!l.contains("user.ps1"));
+        assert!(l.contains("$env:LARP_PROMPTS = 'xbox'"), "{l}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reads_old_backup_names() {
+        let d = std::env::temp_dir().join(format!("vi-tools-names-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join(STATE).join("backup").join("v1.3.0_to_v1.3.1-rc.1_2")).unwrap();
+        fs::write(d.join("BUILD.txt"), "LarpCity v1.3.1-rc.1").unwrap();
+        let r = last_install(&d).unwrap();
+        assert_eq!((r.from.as_str(), r.to.as_str(), r.complete), ("v1.3.0", "v1.3.1-rc.1", false));
+        let _ = fs::remove_dir_all(&d);
+    }
+
 }

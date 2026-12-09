@@ -21,7 +21,8 @@ It is a single Windows executable with nothing else to install. VI Tools is not 
 - **Pacing backend.** On RTX 40 and 50, switches DLSS frame generation between larp's own NGX path and NVIDIA Streamline (see [larpcity/larp#3757](https://github.com/larpcity/larp/issues/3757)) and shows where the setting comes from (`user.ps1`, `user.env`, `bin\launch.ps1` or the F10 menu).
 - **Old and new layout.** From LarpCity v1.3.1 on, your own launch lines belong in `Larp\user.ps1`. When you update from an older version, VI Tools moves your own `LARP_*` lines from `bin\launch.ps1` into `user.ps1`.
 - **Checks itself.** Everything is read again at start, after each action and when you come back to the window.
-- **Updates itself.** On start, VI Tools asks the GitHub API for its own latest release and offers to install it, with the changelog. The download is verified against GitHub's SHA-256 before it replaces the running program.
+- **Rollback.** "Roll back to vX" in the sidebar takes the last install back: the files it replaced come back from the backup and the files it added are removed. The version you leave is kept in `.larp-updater\backup`. Installing an older release always takes its full package, removes files that newer versions added and, when that version's `launch.ps1` does not read `user.ps1` yet, copies your `LARP_*` lines from `user.ps1` back into `launch.ps1`.
+- **Updates itself.** On start, VI Tools asks the GitHub API for its own latest release and offers to install it, with the changelog. The download is verified against GitHub's SHA-256 before it replaces the running program. The version it replaced stays as `vi-tools.old`: click the version pill and "Roll back to 0.x" to go back to it.
 
 ## Usage
 

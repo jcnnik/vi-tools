@@ -268,6 +268,50 @@ pub fn set_var_text(text: &str, name: &str, value: Option<&str>, in_launch: bool
     Some(s)
 }
 
+/// The `$env:LARP_* = '...'` lines of a script with a literal value: name and value as written,
+/// the last one per name.
+pub fn literal_assignments(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for l in text.lines() {
+        let t = l.trim_start();
+        let Some(rest) = t.strip_prefix("$env:").or_else(|| t.strip_prefix("$ENV:")).or_else(|| t.strip_prefix("$Env:")) else { continue };
+        let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        if !name.to_ascii_uppercase().starts_with("LARP_") {
+            continue;
+        }
+        let Some(v) = rest[name.len()..].trim_start().strip_prefix('=').map(str::trim_start) else { continue };
+        let Some(q) = v.chars().next().filter(|c| *c == '\'' || *c == '"') else { continue };
+        let Some(end) = v[1..].find(q) else { continue };
+        let value = v[1..1 + end].to_string();
+        out.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+        out.push((name, value));
+    }
+    out
+}
+
+/// After going back to a launch.ps1 that does not read user.ps1: the player's LARP_* lines from
+/// user.ps1 go into launch.ps1, so they keep working. Returns the lines written.
+pub fn user_lines_into_launch(root: &Path) -> R<Vec<String>> {
+    let Some(launch) = read_text(&launch_ps1(root)) else { return Ok(Vec::new()) };
+    if reads_user_ps1(&launch) || clear_line(&launch.lines().collect::<Vec<_>>()).is_none() {
+        return Ok(Vec::new());
+    }
+    let Some(user) = read_text(&user_ps1(root)) else { return Ok(Vec::new()) };
+    let vars = literal_assignments(&user);
+    if vars.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lines: Vec<String> = vars.iter().map(|(n, v)| format!("$env:{n} = '{v}'")).collect();
+    let changed = rewrite_launch(root, |t| {
+        let mut t = t.to_string();
+        for (n, v) in &vars {
+            t = set_var_text(&t, n, Some(v), true)?;
+        }
+        Some(t)
+    })?;
+    Ok(if changed { lines } else { Vec::new() })
+}
+
 /// Sets a LARP_ variable where this layout keeps own lines: user.ps1 (made if missing) or launch.ps1.
 pub fn set_var(root: &Path, name: &str, value: Option<&str>) -> R<bool> {
     if read_text(&launch_ps1(root)).as_deref().is_some_and(reads_user_ps1) {

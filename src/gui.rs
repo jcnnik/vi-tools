@@ -295,6 +295,10 @@ enum Action {
     CheckSelf,
     SelfUpdateNow,
     SelfLater,
+    About(bool),
+    SelfRollBack,
+    AskRollBack(bool),
+    RollBack,
 }
 
 /// Where the installed version stands among the releases for the chosen card.
@@ -323,6 +327,12 @@ struct App {
     sel: Option<String>,
     full: bool,
     confirm: bool,
+    /// The last install, which "Roll back" takes back.
+    rollback: Option<install::Rollback>,
+    confirm_rollback: bool,
+    /// The About dialog of the version pill, and the VI Tools version vi-tools.old holds.
+    about: bool,
+    previous: Option<String>,
     question: Option<Question>,
     busy: Option<String>,
     progress: Option<(String, u64, u64)>,
@@ -395,8 +405,11 @@ impl App {
             focused: true,
             self_update: None,
             self_check: SelfCheck::Unknown,
+            rollback: None,
+            confirm_rollback: false,
+            about: false,
+            previous: update::previous(),
         };
-        update::remove_old_version();
         // OptiScaler's dxgi.dll and MFG Unlocker's winmm.dll are proxies of system DLLs: next to this
         // exe Windows would load them into VI Tools too (it imports dxgi.dll itself).
         if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) {
@@ -430,6 +443,7 @@ impl App {
     fn check_all(&mut self) {
         let Some(root) = self.root.clone() else { return };
         self.installed = install::installed_tag(&root);
+        self.rollback = install::last_install(&root);
         let game = install::game_dir(&root);
         if game.0 != self.game.0 || self.game_input.is_empty() {
             self.game_input = game.0.clone();
@@ -493,9 +507,12 @@ impl App {
                 Event::Ask(q) => self.question = Some(q),
                 Event::SelfChecked { manual, result } => {
                     self.self_check = match result {
+                        // The version the player rolled back from shows in the pill only.
+                        Ok(Some(r)) if !manual && update::skipped().as_deref() == Some(r.version.as_str()) => SelfCheck::Available(r.version),
                         Ok(Some(r)) => {
                             let v = r.version.clone();
                             self.self_update = Some((Arc::new(r), SelfState::Offered));
+                            self.about = false;
                             SelfCheck::Available(v)
                         }
                         Ok(None) => SelfCheck::Current,
@@ -783,6 +800,22 @@ impl App {
             }
             Action::SelfUpdateNow => self.start_self_update(),
             Action::SelfLater => self.self_update = None,
+            Action::About(open) => self.about = open,
+            Action::SelfRollBack => match update::roll_back().and_then(|exe| std::process::Command::new(&exe).spawn().map_err(|e| format!("rolled back, but the restart failed ({e}). Start VI Tools again."))) {
+                Ok(_) => std::process::exit(0),
+                Err(e) => {
+                    self.log(Level::Error, format!("VI Tools rollback: {e}"));
+                    self.log_open = true;
+                    self.about = false;
+                }
+            },
+            Action::AskRollBack(open) => self.confirm_rollback = open,
+            Action::RollBack => {
+                self.confirm_rollback = false;
+                let Some(root) = self.root.clone() else { return };
+                self.busy = Some("Rolling back".into());
+                self.w.spawn("Roll back", move |w| install::roll_back(&root, w));
+            }
         }
     }
 
@@ -850,6 +883,13 @@ impl App {
                     let b = if pre { secondary(label) } else { primary(label) };
                     if wide(ui, self.busy.is_none(), b).clicked() {
                         act.push(Action::QuickInstall(r.tag_name.clone()));
+                    }
+                }
+                if let Some(r) = &self.rollback {
+                    ui.add_space(2.0);
+                    let b = ui.add_enabled(self.busy.is_none(), ghost(format!("Roll back to {}", r.from)));
+                    if b.on_hover_text(format!("Takes the install of {} back", r.to)).clicked() {
+                        act.push(Action::AskRollBack(true));
                     }
                 }
                 });
@@ -1087,7 +1127,9 @@ impl App {
                 ui.add_space(10.0);
                 let up = install::asset(r, g, false);
                 let full = install::asset(r, g, true);
-                let use_full = (self.full && full.is_some()) || up.is_none();
+                let older = matches!((inst, pos), (Some(n), Some(p)) if p > n);
+                // Going back takes the full package: see install::install.
+                let use_full = ((self.full || older) && full.is_some()) || up.is_none();
                 ui.horizontal(|ui| {
                     let mut names: Vec<String> = Vec::new();
                     if let Some(a) = up {
@@ -1098,7 +1140,7 @@ impl App {
                     }
                     let opts: Vec<&str> = names.iter().map(String::as_str).collect();
                     let sel = if use_full { opts.len() - 1 } else { 0 };
-                    if let Some(i) = segmented(ui, true, &opts, Some(sel)) {
+                    if let Some(i) = segmented(ui, !(older && full.is_some()), &opts, Some(sel)) {
                         act.push(Action::Full(up.is_none() || i == 1));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1113,7 +1155,13 @@ impl App {
                     });
                 });
                 ui.label(
-                    RichText::new(if use_full { "Everything, including bin\\dlss, bin\\fsr and bin\\D3D12." } else { "Only the files that changed." })
+                    RichText::new(if older && full.is_some() {
+                        "Going back always takes the full package, so no file of the newer version stays behind."
+                    } else if use_full {
+                        "Everything, including bin\\dlss, bin\\fsr and bin\\D3D12."
+                    } else {
+                        "Only the files that changed."
+                    })
                         .size(12.0)
                         .color(FAINT),
                 );
@@ -1472,6 +1520,18 @@ impl App {
                 ui.label(RichText::new(root).font(mono(12.5)).color(TEXT));
                 ui.add_space(4.0);
                 ui.label(RichText::new("Close the game first. Saves, cache, settings and user.ps1 stay; replaced files go to .larp-updater\\backup.").size(12.0).color(FAINT));
+                let older = self.releases.as_ref().is_some_and(|rs| install::is_older(rs, &tag, self.installed.as_deref()));
+                if older {
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("This goes back to an older version. Files that newer versions added are removed (into the backup). If its launch.ps1 does not read user.ps1 yet, your LARP_ lines from user.ps1 are copied into launch.ps1.")
+                                .size(12.0)
+                                .color(WARNING),
+                        )
+                        .wrap(),
+                    );
+                }
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     if ui.add(primary("Install")).clicked() {
@@ -1484,6 +1544,32 @@ impl App {
             });
             if m.should_close() {
                 act.push(Action::CancelInstall);
+            }
+        } else if let (true, Some(r)) = (self.confirm_rollback, &self.rollback) {
+            let m = egui::Modal::new(egui::Id::unique("rollback")).backdrop_color(Color32::from_black_alpha(170)).frame(frame).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(RichText::new(format!("Roll back to {}?", r.from)).font(semibold(16.0)).color(TEXT));
+                ui.add_space(4.0);
+                let what = if r.complete {
+                    format!("Puts back the files {} replaced and removes the files it added.", r.to)
+                } else {
+                    format!("Puts back the files {} replaced. This backup is older than VI Tools 0.4 and does not list the files {} added, so those stay.", r.to, r.to)
+                };
+                ui.add(egui::Label::new(RichText::new(what).color(MUTED)).wrap());
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("Close the game first. {} is kept in .larp-updater\\backup.", r.to)).size(12.0).color(FAINT));
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui.add(primary("Roll back")).clicked() {
+                        act.push(Action::RollBack);
+                    }
+                    if ui.add(secondary("Cancel")).clicked() {
+                        act.push(Action::AskRollBack(false));
+                    }
+                });
+            });
+            if m.should_close() {
+                act.push(Action::AskRollBack(false));
             }
         }
     }
@@ -1518,7 +1604,57 @@ impl App {
             ui.painter().circle_filled(dot_at, 3.0, dot);
         }
         if resp.clicked() {
-            act.push(Action::CheckSelf);
+            act.push(Action::About(true));
+        }
+    }
+
+    /// What the version pill opens: the version, the update check and the way back.
+    fn about_dialog(&self, ctx: &egui::Context, act: &mut Vec<Action>) {
+        if !self.about || self.self_update.is_some() {
+            return;
+        }
+        let frame = Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, BORDER)).corner_radius(10).inner_margin(Margin::same(22));
+        let m = egui::Modal::new(egui::Id::unique("about")).backdrop_color(Color32::from_black_alpha(170)).frame(frame).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(RichText::new(format!("VI Tools {}", update::CURRENT_VERSION)).font(semibold(16.0)).color(TEXT));
+            let (tone, line) = match &self.self_check {
+                SelfCheck::Unknown => (MUTED, "Not checked for updates yet.".to_owned()),
+                SelfCheck::Checking => (MUTED, "Asking GitHub for the latest release ...".to_owned()),
+                SelfCheck::Current => (SUCCESS, "Up to date.".to_owned()),
+                SelfCheck::Available(v) => (TEXT, format!("Version {v} is available.")),
+                SelfCheck::Failed(e) => (WARNING, format!("Update check failed: {e}")),
+            };
+            ui.label(RichText::new(line).color(tone));
+            ui.add_space(14.0);
+            let busy = self.busy.is_some();
+            ui.horizontal(|ui| {
+                let checking = matches!(self.self_check, SelfCheck::Checking);
+                let label = match &self.self_check {
+                    SelfCheck::Available(v) => format!("Update to {v}"),
+                    _ => "Check for updates".to_owned(),
+                };
+                if ui.add_enabled(!checking, primary(label)).clicked() {
+                    act.push(Action::CheckSelf);
+                }
+                if let Some(p) = &self.previous {
+                    let r = ui.add_enabled(!busy, secondary(format!("Roll back to {p}"))).on_hover_text("Goes back to the version the last update replaced and restarts. Updating again brings this one back.");
+                    if r.clicked() {
+                        act.push(Action::SelfRollBack);
+                    }
+                }
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.hyperlink_to(RichText::new("View on GitHub").color(MUTED), format!("https://github.com/{}/releases", update::REPO));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(ghost("Close")).clicked() {
+                        act.push(Action::About(false));
+                    }
+                });
+            });
+        });
+        if m.should_close() {
+            act.push(Action::About(false));
         }
     }
 
@@ -1674,6 +1810,7 @@ impl eframe::App for App {
         self.modals(&ctx, &mut act);
         if self.question.is_none() && !self.confirm {
             self.self_update_dialog(&ctx, &mut act);
+            self.about_dialog(&ctx, &mut act);
         }
         for a in act {
             self.run(a);

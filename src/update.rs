@@ -108,6 +108,7 @@ pub fn install(release: &Release, progress: impl Fn(f32)) -> Result<PathBuf, Str
     let (new, old) = (exe.with_extension("new"), exe.with_extension("old"));
     fs::write(&new, &bytes).map_err(|e| format!("could not save the update: {e}"))?;
     let _ = fs::remove_file(&old);
+    let _ = fs::remove_file(exe.with_extension("skip"));
     fs::rename(&exe, &old).map_err(|e| format!("could not replace the program: {e}"))?;
     if let Err(e) = fs::rename(&new, &exe) {
         let _ = fs::rename(&old, &exe); // put the working version back
@@ -116,11 +117,38 @@ pub fn install(release: &Release, progress: impl Fn(f32)) -> Result<PathBuf, Str
     Ok(exe)
 }
 
-/// Removes the executable left behind by the previous update.
-pub fn remove_old_version() {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = fs::remove_file(exe.with_extension("old"));
+/// The version of the executable the last update replaced (vi-tools.old), if it is older than
+/// this one: the version a rollback goes back to.
+pub fn previous() -> Option<String> {
+    let old = std::env::current_exe().ok()?.with_extension("old");
+    let [a, b, c, _] = crate::framegen::file_version(&old)?;
+    let v = format!("{a}.{b}.{c}");
+    is_newer(CURRENT_VERSION, &v).then_some(v)
+}
+
+/// Swaps the running executable with vi-tools.old. The version left stays as vi-tools.old, and the
+/// check at start does not offer it again until the player asks. Returns the path to start.
+pub fn roll_back() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let (old, tmp) = (exe.with_extension("old"), exe.with_extension("rollback"));
+    if !old.is_file() {
+        return Err("there is no previous version to go back to".into());
     }
+    let _ = fs::remove_file(&tmp);
+    fs::rename(&exe, &tmp).map_err(|e| format!("could not replace the program: {e}"))?;
+    if let Err(e) = fs::rename(&old, &exe) {
+        let _ = fs::rename(&tmp, &exe);
+        return Err(format!("could not replace the program: {e}"));
+    }
+    let _ = fs::rename(&tmp, &old);
+    let _ = fs::write(exe.with_extension("skip"), CURRENT_VERSION);
+    Ok(exe)
+}
+
+/// The version the player rolled back from: the check at start does not offer it.
+pub fn skipped() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    fs::read_to_string(exe.with_extension("skip")).ok().map(|s| s.trim().trim_start_matches('v').to_string())
 }
 
 #[cfg(test)]
