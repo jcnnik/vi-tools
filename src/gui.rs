@@ -1369,7 +1369,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(RichText::new("Shortcuts").font(semibold(16.0)).color(TEXT));
-                        ui.label(RichText::new("\"GTA 6\" on your desktop and in the Start menu starts the game through bin\\launch.ps1. Put a gta6.ico in the Larp folder to give it that icon.").color(MUTED));
+                        ui.label(RichText::new("\"GTA VI\" on your desktop and in the Start menu starts the game through bin\\launch.ps1. Put a gta6.ico in the Larp folder to give it that icon.").color(MUTED));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.add(secondary("Add shortcuts")).clicked() {
