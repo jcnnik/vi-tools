@@ -87,8 +87,13 @@ pub fn parse_tag(line: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The tag in BUILD.txt, or in TEST-BUILD.txt when that one is newer: test build zips carry only
+/// larp.exe and TEST-BUILD.txt, so BUILD.txt still names the release they went on top of.
 pub fn installed_tag(root: &Path) -> Option<String> {
-    fs::read_to_string(root.join("BUILD.txt")).ok().and_then(|s| parse_tag(s.lines().next()?))
+    let (b, t) = (root.join("BUILD.txt"), root.join("TEST-BUILD.txt"));
+    let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    let file = if modified(&t) > modified(&b) { t } else { b };
+    fs::read_to_string(file).ok().and_then(|s| parse_tag(s.trim_start_matches('\u{feff}').lines().next()?))
 }
 
 /// Files and folders that belong to the player: kept when they exist, whatever the zip has.
@@ -544,6 +549,25 @@ mod tests {
         assert_eq!(parse_tag("LarpCity v1.3.0-rc.1 - Windows NVIDIA (UPDATE)").as_deref(), Some("v1.3.0-rc.1"));
         assert_eq!(parse_tag("LARP v1.2.3").as_deref(), Some("v1.2.3"));
         assert_eq!(parse_tag("no version"), None);
+    }
+
+    #[test]
+    fn test_build_counts_while_newer() {
+        let d = std::env::temp_dir().join(format!("vi-tools-tag-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let at = |name: &str, text: &str, secs: u64| {
+            fs::write(d.join(name), text).unwrap();
+            let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+            File::options().write(true).open(d.join(name)).unwrap().set_modified(t).unwrap();
+        };
+        at("BUILD.txt", "LarpCity v1.3.1-rc.2 - Windows NVIDIA (UPDATE)", 1_000);
+        assert_eq!(installed_tag(&d).as_deref(), Some("v1.3.1-rc.2"));
+        at("TEST-BUILD.txt", "LarpCity v1.3.1-rc.3-test1 (Windows NVIDIA) - TEST BUILD", 2_000);
+        assert_eq!(installed_tag(&d).as_deref(), Some("v1.3.1-rc.3-test1"));
+        // A later release writes BUILD.txt anew.
+        at("BUILD.txt", "LarpCity v1.3.1-rc.3 - Windows NVIDIA (UPDATE)", 3_000);
+        assert_eq!(installed_tag(&d).as_deref(), Some("v1.3.1-rc.3"));
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
