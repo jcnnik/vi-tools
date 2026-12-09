@@ -1,0 +1,1519 @@
+//! The window. Everything slow runs in `task::Worker` jobs; the window only draws state and turns
+//! clicks into `Action`s, which are carried out after drawing.
+//!
+//! The look follows Unscene and OpenMouse Desktop: neutral zinc near-black, Geist, white primary
+//! buttons, quiet outlined secondary ones and small status pills.
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+
+use eframe::egui::{self, vec2, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText, Stroke};
+
+use crate::fgfix::{self, FgStatus, FileState, Launch, Source};
+use crate::gpu::{self, Adapter};
+use crate::install::{self, Gpu, Release};
+use crate::nv::{self, Change, Gsync};
+use crate::task::{Event, Level, Question, Worker};
+use crate::update;
+
+// Zinc, as in Unscene.
+const BG: Color32 = Color32::from_rgb(9, 9, 11);
+const SURFACE: Color32 = Color32::from_rgb(18, 18, 20);
+const SURFACE_HOVER: Color32 = Color32::from_rgb(26, 26, 29);
+const BORDER: Color32 = Color32::from_rgb(35, 35, 38);
+const BORDER_STRONG: Color32 = Color32::from_rgb(63, 63, 70);
+const TEXT: Color32 = Color32::from_rgb(250, 250, 250);
+const MUTED: Color32 = Color32::from_rgb(161, 161, 170);
+const FAINT: Color32 = Color32::from_rgb(113, 113, 122);
+const SUCCESS: Color32 = Color32::from_rgb(34, 197, 94);
+const WARNING: Color32 = Color32::from_rgb(245, 158, 11);
+const DANGER: Color32 = Color32::from_rgb(239, 68, 68);
+
+const SIDEBAR: f32 = 232.0;
+
+pub fn run(root: Option<PathBuf>) -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("VI Tools")
+            .with_inner_size([1080.0, 720.0])
+            .with_min_inner_size([820.0, 540.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "VI Tools",
+        options,
+        Box::new(move |cc| {
+            setup_fonts(&cc.egui_ctx);
+            setup_theme(&cc.egui_ctx);
+            Ok(Box::new(App::new(cc, root)))
+        }),
+    )
+}
+
+// ---- look ---------------------------------------------------------------------------------------
+
+fn medium(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("medium".into()))
+}
+
+fn semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("semibold".into()))
+}
+
+fn mono(size: f32) -> FontId {
+    FontId::monospace(size)
+}
+
+/// Geist and Geist Mono (SIL OFL 1.1, assets/fonts/OFL.txt), egui's own fonts after them for symbols.
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    for (name, bytes) in [
+        ("geist", &include_bytes!("../assets/fonts/Geist-Regular.ttf")[..]),
+        ("geist-medium", &include_bytes!("../assets/fonts/Geist-Medium.ttf")[..]),
+        ("geist-semibold", &include_bytes!("../assets/fonts/Geist-SemiBold.ttf")[..]),
+        ("geist-mono", &include_bytes!("../assets/fonts/GeistMono-Regular.ttf")[..]),
+    ] {
+        fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_static(bytes)));
+    }
+    let defaults = fonts.families[&FontFamily::Proportional].clone();
+    let family = |primary: &str| -> Vec<String> { std::iter::once(primary.to_owned()).chain(defaults.iter().cloned()).collect() };
+    fonts.families.insert(FontFamily::Proportional, family("geist"));
+    fonts.families.insert(FontFamily::Name("medium".into()), family("geist-medium"));
+    fonts.families.insert(FontFamily::Name("semibold".into()), family("geist-semibold"));
+    fonts.families.insert(FontFamily::Monospace, family("geist-mono"));
+    ctx.set_fonts(fonts);
+}
+
+fn setup_theme(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        use egui::TextStyle;
+        style.text_styles = [
+            (TextStyle::Heading, semibold(15.0)),
+            (TextStyle::Body, FontId::proportional(13.5)),
+            (TextStyle::Button, medium(13.0)),
+            (TextStyle::Small, FontId::proportional(12.0)),
+            (TextStyle::Monospace, mono(12.0)),
+        ]
+        .into();
+        let s = &mut style.spacing;
+        s.item_spacing = vec2(8.0, 8.0);
+        s.button_padding = vec2(12.0, 6.0);
+        s.interact_size.y = 30.0;
+
+        let v = &mut style.visuals;
+        v.panel_fill = BG;
+        v.window_fill = SURFACE;
+        v.window_stroke = Stroke::new(1.0, BORDER);
+        v.window_corner_radius = CornerRadius::same(8);
+        v.extreme_bg_color = SURFACE;
+        v.faint_bg_color = SURFACE;
+        v.text_edit_bg_color = Some(SURFACE);
+        v.weak_text_color = Some(MUTED);
+        v.selection.bg_fill = BORDER_STRONG;
+        v.selection.stroke = Stroke::new(1.0, TEXT);
+        v.hyperlink_color = TEXT;
+        v.warn_fg_color = WARNING;
+        v.error_fg_color = DANGER;
+
+        let w = &mut v.widgets;
+        let radius = CornerRadius::same(6);
+        w.noninteractive.bg_fill = BG;
+        w.noninteractive.weak_bg_fill = BG;
+        w.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+        w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+        w.noninteractive.corner_radius = radius;
+        for (state, fill, stroke) in [
+            (&mut w.inactive, SURFACE, BORDER),
+            (&mut w.hovered, SURFACE_HOVER, BORDER_STRONG),
+            (&mut w.active, BORDER, BORDER_STRONG),
+            (&mut w.open, SURFACE_HOVER, BORDER_STRONG),
+        ] {
+            state.bg_fill = fill;
+            state.weak_bg_fill = fill;
+            state.bg_stroke = Stroke::new(1.0, stroke);
+            state.fg_stroke = Stroke::new(1.0, TEXT);
+            state.corner_radius = radius;
+            state.expansion = 0.0;
+        }
+    });
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tone {
+    Good,
+    Warn,
+    Bad,
+    Quiet,
+}
+
+impl Tone {
+    fn color(self) -> Color32 {
+        match self {
+            Tone::Good => SUCCESS,
+            Tone::Warn => WARNING,
+            Tone::Bad => DANGER,
+            Tone::Quiet => MUTED,
+        }
+    }
+}
+
+/// White button with dark text: the one action a page is about.
+fn primary(text: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.into()).font(medium(13.5)).color(BG))
+        .fill(TEXT)
+        .stroke(Stroke::NONE)
+        .corner_radius(6)
+        .min_size(vec2(0.0, 32.0))
+}
+
+/// Outlined button for everything else.
+fn secondary(text: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.into()).font(medium(13.0)).color(TEXT)).corner_radius(6).min_size(vec2(0.0, 32.0))
+}
+
+/// Text-only button, framed on hover.
+fn ghost(text: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.into()).color(MUTED)).frame_when_inactive(false)
+}
+
+/// "● Connected": a dot and a word on a faint tint of the same color, sized to its text.
+fn pill(ui: &mut egui::Ui, tone: Tone, text: &str) {
+    let c = tone.color();
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), medium(12.0), c);
+    let size = vec2(galley.size().x + 29.0, 22.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(255), c.gamma_multiply(0.14));
+    p.circle_filled(egui::pos2(rect.left() + 12.0, rect.center().y), 3.0, c);
+    p.galley(egui::pos2(rect.left() + 20.0, rect.center().y - galley.size().y / 2.0), galley, c);
+}
+
+/// A button across the whole width, its text centered.
+fn wide(ui: &mut egui::Ui, enabled: bool, b: egui::Button<'static>) -> egui::Response {
+    let w = ui.available_width();
+    ui.add_enabled_ui(enabled, |ui| ui.add_sized([w, 32.0], b)).inner
+}
+
+fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, BORDER)).corner_radius(8).inner_margin(Margin::same(18)).show(ui, add).inner
+}
+
+/// A choice of a few values in one framed row, as Unscene's filter. Returns the one clicked.
+fn segmented(ui: &mut egui::Ui, enabled: bool, options: &[&str], selected: Option<usize>) -> Option<usize> {
+    let mut clicked = None;
+    Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, BORDER)).corner_radius(7).inner_margin(Margin::same(2)).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.horizontal(|ui| {
+            for (i, o) in options.iter().enumerate() {
+                let on = selected == Some(i);
+                let b = egui::Button::new(RichText::new(*o).font(medium(13.0)).color(if on { TEXT } else { MUTED }))
+                    .fill(if on { BORDER } else { Color32::TRANSPARENT })
+                    .stroke(Stroke::NONE)
+                    .corner_radius(5)
+                    .min_size(vec2(0.0, 28.0));
+                if ui.add_enabled(enabled, b).clicked() && !on {
+                    clicked = Some(i);
+                }
+            }
+        });
+    });
+    clicked
+}
+
+fn page_title(ui: &mut egui::Ui, title: &str, sub: &str) {
+    ui.label(RichText::new(title).font(semibold(22.0)).color(TEXT));
+    if !sub.is_empty() {
+        ui.label(RichText::new(sub).color(MUTED));
+    }
+    ui.add_space(14.0);
+}
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(title).font(semibold(14.0)).color(TEXT));
+}
+
+/// Label and value rows of a card.
+fn rows(ui: &mut egui::Ui, id: &str, rows: &[(&str, String, Color32)]) {
+    egui::Grid::new(id).num_columns(2).spacing([20.0, 7.0]).show(ui, |ui| {
+        for (k, v, c) in rows {
+            ui.label(RichText::new(*k).color(MUTED));
+            ui.label(RichText::new(v).color(*c));
+            ui.end_row();
+        }
+    });
+}
+
+fn level_color(l: Level) -> Color32 {
+    match l {
+        Level::Info => MUTED,
+        Level::Ok => SUCCESS,
+        Level::Warn => WARNING,
+        Level::Error => DANGER,
+    }
+}
+
+// ---- state ----------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Overview,
+    Releases,
+    Nvidia,
+    Framegen,
+    Game,
+}
+
+enum Action {
+    Tab(Tab),
+    CheckAll,
+    CheckReleases,
+    Select(String),
+    SetGpu(Gpu),
+    Full(bool),
+    AskInstall,
+    QuickInstall(String),
+    Install,
+    CancelInstall,
+    Answer(bool),
+    Nv(Change),
+    FgApply,
+    FgRevert,
+    SaveGameDir,
+    PickGameDir,
+    PickRoot,
+    UseRoot,
+    ToggleLog,
+    CheckSelf,
+    SelfUpdateNow,
+    SelfLater,
+}
+
+/// Where the installed version stands among the releases for the chosen card.
+enum Versions<'a> {
+    Loading,
+    Failed,
+    None,
+    /// The installed tag is not among them; the newest.
+    Unknown(&'a Release),
+    Current,
+    /// Newer releases: the newest stable one among them if any, and the newest of all.
+    Newer { stable: Option<&'a Release>, newest: &'a Release },
+}
+
+struct App {
+    w: Worker,
+    rx: Receiver<Event>,
+    root: Option<PathBuf>,
+    root_input: String,
+    installed: Option<String>,
+    adapters: Vec<Adapter>,
+    gpu: Option<Gpu>,
+    tab: Tab,
+    releases: Option<Arc<Vec<Release>>>,
+    releases_err: Option<String>,
+    sel: Option<String>,
+    full: bool,
+    confirm: bool,
+    question: Option<Question>,
+    busy: Option<String>,
+    progress: Option<(String, u64, u64)>,
+    log: Vec<(Level, String)>,
+    log_open: bool,
+    nv: Option<Result<Option<nv::Status>, String>>,
+    nv_mb: u32,
+    fg: Option<FgStatus>,
+    game: (String, bool),
+    game_input: String,
+    focused: bool,
+    self_update: Option<(Arc<update::Release>, SelfState)>,
+    self_check: SelfCheck,
+}
+
+/// VI Tools' own update, once offered.
+enum SelfState {
+    Offered,
+    Downloading(f32),
+    Failed(String),
+}
+
+/// What the version pill next to the name shows.
+enum SelfCheck {
+    Unknown,
+    Checking,
+    Current,
+    Available(String),
+    Failed(String),
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext, root: Option<PathBuf>) -> Self {
+        let (tx, rx) = channel();
+        let adapters = gpu::adapters();
+        let gpu = gpu::classify(&adapters);
+        let nv_mb = nv::recommended_mb(gpu::nvidia_vram(&adapters));
+        let mut app = Self {
+            w: Worker::new(tx, cc.egui_ctx.clone()),
+            rx,
+            root: None,
+            root_input: String::new(),
+            installed: None,
+            adapters,
+            gpu,
+            tab: Tab::Overview,
+            releases: None,
+            releases_err: None,
+            sel: None,
+            full: false,
+            confirm: false,
+            question: None,
+            busy: None,
+            progress: None,
+            log: Vec::new(),
+            log_open: false,
+            nv: None,
+            nv_mb,
+            fg: None,
+            game: (String::new(), false),
+            game_input: String::new(),
+            focused: true,
+            self_update: None,
+            self_check: SelfCheck::Unknown,
+        };
+        update::remove_old_version();
+        // Debug builds skip it, so a dev build never replaces itself with a release.
+        if !cfg!(debug_assertions) || std::env::var_os("VI_TOOLS_SELF_RELEASE").is_some() {
+            app.check_self(false);
+        }
+        if let Some(r) = root {
+            app.open_root(r);
+        }
+        app
+    }
+
+    fn open_root(&mut self, r: PathBuf) {
+        self.root_input = r.display().to_string();
+        self.root = Some(r);
+        self.check_all();
+        self.check_releases();
+    }
+
+    fn has_nvidia(&self) -> bool {
+        self.adapters.iter().any(|a| a.vendor == gpu::NVIDIA) || self.gpu == Some(Gpu::Nvidia)
+    }
+
+    /// Reads everything local again: version, game folder, NVIDIA profile, frame generation.
+    fn check_all(&mut self) {
+        let Some(root) = self.root.clone() else { return };
+        self.installed = install::installed_tag(&root);
+        let game = install::game_dir(&root);
+        if game.0 != self.game.0 || self.game_input.is_empty() {
+            self.game_input = game.0.clone();
+        }
+        self.game = game;
+        self.full = install::full_by_default(&root);
+        if self.has_nvidia() {
+            self.w.spawn_quiet(|w| w.send(Event::Nv(nv::status())));
+        }
+        self.w.spawn_quiet(move |w| w.send(Event::Fg(fgfix::status(&root))));
+    }
+
+    fn check_self(&mut self, manual: bool) {
+        self.self_check = SelfCheck::Checking;
+        self.w.spawn_quiet(move |w| w.send(Event::SelfChecked { manual, result: update::check() }));
+    }
+
+    fn start_self_update(&mut self) {
+        let Some((release, state)) = &mut self.self_update else { return };
+        *state = SelfState::Downloading(0.0);
+        let release = release.clone();
+        self.w.spawn_quiet(move |w| {
+            let r = update::install(&release, |p| w.send(Event::SelfProgress(p)));
+            w.send(match r {
+                Ok(exe) => Event::SelfInstalled(exe),
+                Err(e) => Event::SelfFailed(e),
+            });
+        });
+    }
+
+    fn check_releases(&mut self) {
+        self.releases = None;
+        self.releases_err = None;
+        self.w.spawn_quiet(|w| w.send(Event::Releases(install::fetch_releases().map_err(|e| e.to_string()))));
+    }
+
+    fn log(&mut self, l: Level, s: impl Into<String>) {
+        self.log.push((l, s.into()));
+        if self.log.len() > 2000 {
+            self.log.drain(..500);
+        }
+    }
+
+    fn poll(&mut self) {
+        while let Ok(e) = self.rx.try_recv() {
+            match e {
+                Event::Log(l, s) => self.log(l, s),
+                Event::Progress(p) => self.progress = p,
+                Event::Releases(Ok(v)) => {
+                    self.log(Level::Info, format!("Loaded {} releases from github.com/{}.", v.len(), install::REPO));
+                    self.releases = Some(Arc::new(v));
+                    self.preselect();
+                }
+                Event::Releases(Err(e)) => {
+                    self.log(Level::Error, format!("Could not load releases: {e}"));
+                    self.releases_err = Some(e);
+                }
+                Event::Ask(q) => self.question = Some(q),
+                Event::SelfChecked { manual, result } => {
+                    self.self_check = match result {
+                        Ok(Some(r)) => {
+                            let v = r.version.clone();
+                            self.self_update = Some((Arc::new(r), SelfState::Offered));
+                            SelfCheck::Available(v)
+                        }
+                        Ok(None) => SelfCheck::Current,
+                        Err(e) if manual => SelfCheck::Failed(e),
+                        // Offline or rate-limited at start: stay quiet, the next start tries again.
+                        Err(_) => SelfCheck::Unknown,
+                    };
+                }
+                Event::SelfProgress(p) => {
+                    if let Some((_, s)) = &mut self.self_update {
+                        *s = SelfState::Downloading(p);
+                    }
+                }
+                Event::SelfFailed(e) => {
+                    if let Some((_, s)) = &mut self.self_update {
+                        *s = SelfState::Failed(e);
+                    }
+                }
+                Event::SelfInstalled(exe) => match std::process::Command::new(&exe).spawn() {
+                    Ok(_) => std::process::exit(0),
+                    Err(e) => {
+                        if let Some((_, s)) = &mut self.self_update {
+                            *s = SelfState::Failed(format!("Update installed, but the restart failed ({e}). Start VI Tools again."));
+                        }
+                    }
+                },
+                Event::Nv(s) => self.nv = Some(s),
+                Event::Fg(s) => self.fg = Some(s),
+                Event::Done(label, r) => {
+                    self.busy = None;
+                    match r {
+                        Ok(s) => self.log(Level::Ok, format!("{label}: {s}")),
+                        Err(e) => {
+                            self.log(Level::Error, format!("{label}: {e}"));
+                            self.log_open = true;
+                        }
+                    }
+                    self.check_all();
+                    if !self.game.1 && self.root.is_some() {
+                        self.log(Level::Warn, "The game folder is missing or wrong (game-dir.txt).");
+                        self.tab = Tab::Game;
+                    }
+                }
+            }
+        }
+    }
+
+    /// What the Releases page shows first: the update on offer, else the installed one, else the newest.
+    fn preselect(&mut self) {
+        if self.sel.as_ref().is_some_and(|t| self.list().iter().any(|r| &r.tag_name == t)) {
+            return;
+        }
+        self.sel = match self.versions() {
+            Versions::Newer { stable: Some(s), .. } => Some(s.tag_name.clone()),
+            Versions::Newer { newest, .. } | Versions::Unknown(newest) => Some(newest.tag_name.clone()),
+            Versions::Current => self.installed.clone(),
+            _ => None,
+        };
+    }
+
+    /// The releases for the chosen card, newest first.
+    fn list(&self) -> Vec<&Release> {
+        let (Some(rs), Some(g)) = (&self.releases, self.gpu) else { return Vec::new() };
+        rs.iter().filter(|r| !r.draft && (install::asset(r, g, false).is_some() || install::asset(r, g, true).is_some())).collect()
+    }
+
+    fn versions(&self) -> Versions<'_> {
+        if self.releases.is_none() {
+            return if self.releases_err.is_some() { Versions::Failed } else { Versions::Loading };
+        }
+        let list = self.list();
+        let Some(&newest) = list.first() else { return Versions::None };
+        match self.installed.as_ref().and_then(|t| list.iter().position(|r| &r.tag_name == t)) {
+            None => Versions::Unknown(newest),
+            Some(0) => Versions::Current,
+            Some(n) => Versions::Newer { stable: list[..n].iter().find(|r| !r.prerelease).copied(), newest },
+        }
+    }
+
+    /// The release the window offers to install, and whether it is a pre-release.
+    fn offer(&self) -> Option<(&Release, bool)> {
+        match self.versions() {
+            Versions::Newer { stable: Some(s), .. } => Some((s, false)),
+            Versions::Newer { newest, .. } | Versions::Unknown(newest) => Some((newest, newest.prerelease)),
+            _ => None,
+        }
+    }
+
+    fn version_state(&self) -> (Tone, String) {
+        let card = self.gpu.map_or("this graphics card", Gpu::label);
+        match self.versions() {
+            Versions::Loading => (Tone::Quiet, "Checking GitHub".into()),
+            Versions::Failed => (Tone::Bad, "GitHub unreachable".into()),
+            Versions::None if self.gpu.is_none() => (Tone::Warn, "Graphics card not detected".into()),
+            Versions::None => (Tone::Warn, format!("No releases for {card}")),
+            Versions::Current => (Tone::Good, "Up to date".into()),
+            Versions::Unknown(_) => (Tone::Warn, "Unknown version".into()),
+            Versions::Newer { stable: Some(s), .. } => (Tone::Good, format!("{} available", s.tag_name)),
+            Versions::Newer { newest, .. } => (Tone::Warn, format!("{} test build", newest.tag_name)),
+        }
+    }
+
+    fn nv_state(&self) -> (Tone, &'static str) {
+        if !self.has_nvidia() {
+            return (Tone::Quiet, "No NVIDIA card");
+        }
+        match &self.nv {
+            None => (Tone::Quiet, "Checking"),
+            Some(Err(_)) => (Tone::Bad, "Unreadable"),
+            Some(Ok(None)) => (Tone::Quiet, "No NVIDIA driver"),
+            Some(Ok(Some(s))) if s.heap_mb() >= Some(self.nv_mb) => (Tone::Good, "Set up"),
+            Some(Ok(Some(s))) if s.heap_ok() => (Tone::Warn, "Heap below recommended"),
+            Some(Ok(Some(_))) => (Tone::Bad, "Shader heap not set"),
+        }
+    }
+
+    fn fg_state(&self) -> (Tone, &'static str) {
+        match &self.fg {
+            None => (Tone::Quiet, "Checking"),
+            Some(f) => match (f.launch, f.done()) {
+                (Launch::Streamline, true) => (Tone::Good, "Streamline"),
+                (Launch::Streamline, false) => (Tone::Bad, "Files missing"),
+                (Launch::Ngx, _) => (Tone::Quiet, "NGX"),
+                (Launch::Unknown, _) => (Tone::Bad, "Unknown launcher"),
+            },
+        }
+    }
+
+    fn game_state(&self) -> (Tone, &'static str) {
+        if self.game.1 {
+            (Tone::Good, "Found")
+        } else {
+            (Tone::Bad, "Not set")
+        }
+    }
+
+    fn run(&mut self, a: Action) {
+        match a {
+            Action::Tab(t) => self.tab = t,
+            Action::CheckAll => {
+                self.check_all();
+                self.check_releases();
+            }
+            Action::CheckReleases => self.check_releases(),
+            Action::Select(t) => self.sel = Some(t),
+            Action::SetGpu(g) => {
+                self.gpu = Some(g);
+                self.sel = None;
+                self.preselect();
+            }
+            Action::Full(f) => self.full = f,
+            Action::AskInstall => self.confirm = true,
+            Action::QuickInstall(tag) => {
+                self.sel = Some(tag);
+                if let Some(root) = &self.root {
+                    self.full = install::full_by_default(root);
+                }
+                let g = self.gpu.unwrap_or(Gpu::Nvidia);
+                if let Some(r) = self.list().into_iter().find(|r| Some(&r.tag_name) == self.sel.as_ref()) {
+                    if install::asset(r, g, false).is_none() {
+                        self.full = true;
+                    } else if install::asset(r, g, true).is_none() {
+                        self.full = false;
+                    }
+                }
+                self.confirm = true;
+            }
+            Action::CancelInstall => self.confirm = false,
+            Action::Install => {
+                self.confirm = false;
+                let (Some(root), Some(rs), Some(g), Some(tag)) = (self.root.clone(), self.releases.clone(), self.gpu, self.sel.clone()) else { return };
+                let installed = self.installed.clone();
+                let full = self.full;
+                self.busy = Some(format!("Installing {tag}"));
+                self.w.spawn("Install", move |w| {
+                    let rel = rs.iter().find(|r| r.tag_name == tag).ok_or("release not found")?;
+                    install::install(&root, &rs, rel, g, installed.as_deref(), full, w)
+                });
+            }
+            Action::Answer(take_new) => {
+                if let Some(q) = self.question.take() {
+                    let _ = q.reply.send(take_new);
+                }
+            }
+            Action::Nv(c) => {
+                self.busy = Some("Writing the NVIDIA profile".into());
+                self.log(Level::Info, "Writing the NVIDIA profile (Windows may ask for administrator rights) ...");
+                self.w.spawn("NVIDIA profile", move |w| {
+                    for l in nv::apply_or_elevate(c)? {
+                        w.log(l);
+                    }
+                    Ok("saved. It applies from the next game start.".into())
+                });
+            }
+            Action::FgApply => {
+                let Some(root) = self.root.clone() else { return };
+                self.busy = Some("Switching to Streamline".into());
+                self.w.spawn("Frame generation", move |w| fgfix::apply(&root, w));
+            }
+            Action::FgRevert => {
+                let Some(root) = self.root.clone() else { return };
+                self.busy = Some("Switching to NGX".into());
+                self.w.spawn("Frame generation", move |_| fgfix::revert(&root));
+            }
+            Action::SaveGameDir => {
+                let Some(root) = self.root.clone() else { return };
+                match install::set_game_dir(&root, &self.game_input) {
+                    Ok(d) => self.log(Level::Ok, format!("Game folder set: {d}")),
+                    Err(e) => self.log(Level::Error, e.to_string()),
+                }
+                self.game = install::game_dir(&root);
+            }
+            Action::PickGameDir => {
+                if let Some(d) = pick_folder() {
+                    self.game_input = d.display().to_string();
+                }
+            }
+            Action::PickRoot => {
+                if let Some(d) = pick_folder() {
+                    self.root_input = d.display().to_string();
+                    self.run(Action::UseRoot);
+                }
+            }
+            Action::UseRoot => {
+                let d = PathBuf::from(self.root_input.trim().trim_matches('"'));
+                if install::is_larp_folder(&d) {
+                    self.open_root(d);
+                } else {
+                    self.log(Level::Error, format!("Not a Larp folder (no bin\\larp.exe): {}", d.display()));
+                }
+            }
+            Action::ToggleLog => self.log_open = !self.log_open,
+            Action::CheckSelf => {
+                if let SelfCheck::Available(_) = self.self_check {
+                    // The pill reopens the dialog that "Later" closed.
+                    if self.self_update.is_none() {
+                        self.check_self(true);
+                    }
+                } else {
+                    self.check_self(true);
+                }
+            }
+            Action::SelfUpdateNow => self.start_self_update(),
+            Action::SelfLater => self.self_update = None,
+        }
+    }
+
+    // ---- sidebar ----------------------------------------------------------------------------------
+
+    fn sidebar(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("VI Tools").font(semibold(15.0)).color(TEXT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.version_pill(ui, act));
+        });
+        ui.add_space(18.0);
+        let items = [
+            (Tab::Overview, "Overview", None),
+            (Tab::Releases, "Releases", Some(self.version_state().0)),
+            (Tab::Nvidia, "NVIDIA profile", Some(self.nv_state().0)),
+            (Tab::Framegen, "Frame generation", Some(self.fg_state().0)),
+            (Tab::Game, "Game folder", Some(self.game_state().0)),
+        ];
+        for (t, name, tone) in items {
+            let on = self.tab == t;
+            let enabled = self.root.is_some() || t == Tab::Overview;
+            let fill = if on { SUCCESS.gamma_multiply(0.12) } else { Color32::TRANSPARENT };
+            let r = Frame::new().fill(fill).corner_radius(7).inner_margin(Margin { left: 12, right: 10, top: 8, bottom: 8 }).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(name).font(medium(13.5)).color(if on { TEXT } else if enabled { MUTED } else { FAINT }));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // Only states that ask for something get a dot: green everywhere is noise.
+                        if let Some(tone) = tone.filter(|t| matches!(t, Tone::Warn | Tone::Bad)) {
+                            let (rr, _) = ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
+                            ui.painter().circle_filled(rr.center(), 3.5, tone.color());
+                        }
+                    });
+                });
+            });
+            let resp = ui.interact(r.response.rect, egui::Id::unique(("nav", name)), egui::Sense::click());
+            if on {
+                let rect = r.response.rect;
+                ui.painter().rect_filled(egui::Rect::from_min_size(rect.left_top() + vec2(0.0, 8.0), vec2(2.0, rect.height() - 16.0)), 1, SUCCESS);
+            } else if resp.hovered() && enabled {
+                ui.painter().rect_filled(r.response.rect, 7, SURFACE_HOVER.gamma_multiply(0.6));
+            }
+            if resp.clicked() && enabled {
+                act.push(Action::Tab(t));
+            }
+            ui.add_space(2.0);
+        }
+
+    }
+
+    /// The bottom of the sidebar: the installed LarpCity version and its update, as OpenMouse's card.
+    fn sidebar_card(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
+        {
+            Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, BORDER)).corner_radius(8).inner_margin(Margin::same(14)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.label(RichText::new("Installed").font(medium(12.0)).color(MUTED));
+                ui.label(RichText::new(self.installed.as_deref().unwrap_or("none")).font(semibold(17.0)).color(TEXT));
+                let (tone, text) = self.version_state();
+                pill(ui, tone, &text);
+                if let Some((r, pre)) = self.offer() {
+                    ui.add_space(4.0);
+                    let label = format!("Install {}", r.tag_name);
+                    let b = if pre { secondary(label) } else { primary(label) };
+                    if wide(ui, self.busy.is_none(), b).clicked() {
+                        act.push(Action::QuickInstall(r.tag_name.clone()));
+                    }
+                }
+                });
+            });
+            ui.add_space(2.0);
+            if self.root.is_some() && ui.add_enabled(self.busy.is_none(), ghost("Check again")).clicked() {
+                act.push(Action::CheckAll);
+            }
+        }
+    }
+
+    // ---- pages ----------------------------------------------------------------------------------
+
+    fn overview(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
+        let gpus = self.adapters.iter().map(Adapter::label).collect::<Vec<_>>().join(", ");
+        page_title(ui, "Overview", if gpus.is_empty() { "No graphics card detected" } else { &gpus });
+
+        let width = ui.available_width();
+        let cols = if width > 760.0 { 2 } else { 1 };
+        let gap = 16.0;
+        let card_w = (width - gap * (cols as f32 - 1.0)) / cols as f32;
+        let cards: Vec<Box<dyn Fn(&mut egui::Ui, &mut Vec<Action>) + '_>> = vec![
+            Box::new(|ui, act| self.card_version(ui, act)),
+            Box::new(|ui, act| self.card_nvidia(ui, act)),
+            Box::new(|ui, act| self.card_framegen(ui, act)),
+            Box::new(|ui, act| self.card_game(ui, act)),
+        ];
+        for chunk in cards.chunks(cols) {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for c in chunk {
+                    ui.allocate_ui_with_layout(vec2(card_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(card_w);
+                        card(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.set_min_height(150.0);
+                            c(ui, act)
+                        });
+                    });
+                }
+            });
+            ui.add_space(gap - 8.0);
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new("Everything is read again at start, after each action and when you come back to this window.").size(12.0).color(FAINT));
+    }
+
+    fn card_head(ui: &mut egui::Ui, title: &str, tone: Tone, state: &str) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).font(semibold(16.0)).color(TEXT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| pill(ui, tone, state));
+        });
+    }
+
+    fn card_version(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
+        let (tone, state) = self.version_state();
+        Self::card_head(ui, "LarpCity", tone, &state);
+        ui.label(RichText::new(format!("{} release", self.gpu.map_or("Unknown", Gpu::label))).size(12.5).color(MUTED));
+        ui.add_space(6.0);
+        let latest = self.list().first().map_or("-".to_string(), |r| r.tag_name.clone());
+        rows(ui, "ov_ver", &[("Installed", self.installed.clone().unwrap_or("none".into()), TEXT), ("Newest", latest, TEXT)]);
+        ui.add_space(10.0);
+        match self.offer() {
+            Some((r, pre)) => {
+                let label = format!("Install {}", r.tag_name);
+                if wide(ui, self.busy.is_none(), if pre { secondary(label) } else { primary(label) }).clicked() {
+                    act.push(Action::QuickInstall(r.tag_name.clone()));
+                }
+            }
+            None => {
+                if wide(ui, true, secondary("View releases")).clicked() {
+                    act.push(Action::Tab(Tab::Releases));
+                }
+            }
+        }
+    }
+
+    fn card_nvidia(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
+        let (tone, state) = self.nv_state();
+        Self::card_head(ui, "NVIDIA profile", tone, state);
+        ui.label(RichText::new("Shader heap and G-SYNC for larp.exe").size(12.5).color(MUTED));
+        ui.add_space(6.0);
+        let (heap, gsync) = match &self.nv {
+            Some(Ok(Some(s))) => (
+                s.heap_mb().map_or("driver default (512 MiB)".to_string(), |mb| format!("{mb} MiB")),
+                gsync_text(s.gsync).to_string(),
+            ),
+            _ => ("-".into(), "-".into()),
+        };
+        rows(ui, "ov_nv", &[("Shader heap", heap, TEXT), ("G-SYNC", gsync, TEXT)]);
+        ui.add_space(10.0);
+        let b = if tone == Tone::Bad || tone == Tone::Warn { primary("Configure") } else { secondary("Configure") };
+        if wide(ui, self.has_nvidia(), b).clicked() {
+            act.push(Action::Tab(Tab::Nvidia));
+        }
+    }
+
+    fn card_framegen(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
+        let (tone, state) = self.fg_state();
+        Self::card_head(ui, "Frame generation", tone, state);
+        ui.label(RichText::new("DLSS frame generation backend").size(12.5).color(MUTED));
+        ui.add_space(6.0);
+        let (src, mult) = match &self.fg {
+            Some(f) => (f.source.label().to_string(), f.multiplier.as_ref().map_or("larp's default".to_string(), |m| m.0.clone())),
+            None => ("-".into(), "-".into()),
+        };
+        rows(ui, "ov_fg", &[("Set in", src, TEXT), ("Multiplier", mult, TEXT)]);
+        ui.add_space(10.0);
+        let b = if tone == Tone::Bad { primary("Configure") } else { secondary("Configure") };
+        if wide(ui, true, b).clicked() {
+            act.push(Action::Tab(Tab::Framegen));
+        }
+    }
+
+    fn card_game(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
+        let (tone, state) = self.game_state();
+        Self::card_head(ui, "Game folder", tone, state);
+        ui.label(RichText::new(format!("Folder with {}", install::GAME_EXE)).size(12.5).color(MUTED));
+        ui.add_space(6.0);
+        let path = if self.game.0.is_empty() { "not set".to_string() } else { self.game.0.clone() };
+        ui.label(RichText::new(path).font(mono(12.0)).color(if self.game.1 { TEXT } else { DANGER }));
+        let layout = match &self.fg {
+            Some(f) if f.user_ps1 => "Own launch lines: user.ps1",
+            Some(_) => "Own launch lines: bin\\launch.ps1 (old layout)",
+            None => "",
+        };
+        ui.label(RichText::new(layout).size(12.5).color(MUTED));
+        ui.add_space(10.0);
+        let b = if self.game.1 { secondary("Change") } else { primary("Set game folder") };
+        if wide(ui, true, b).clicked() {
+            act.push(Action::Tab(Tab::Game));
+        }
+    }
+
+    fn releases(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
+        if self.releases.is_none() {
+            page_title(ui, "Releases", "");
+            if let Some(e) = &self.releases_err {
+                ui.colored_label(DANGER, format!("Could not load releases: {e}"));
+                if ui.add(secondary("Try again")).clicked() {
+                    act.push(Action::CheckReleases);
+                }
+            } else {
+                ui.spinner();
+            }
+            return;
+        }
+        let list = self.list();
+        let inst = self.installed.as_ref().and_then(|t| list.iter().position(|r| &r.tag_name == t));
+        egui::Panel::left("release_list")
+            .resizable(false)
+            .exact_size(280.0)
+            .show_separator_line(false)
+            .frame(Frame::new().inner_margin(Margin { left: 0, right: 16, top: 0, bottom: 0 }))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Releases").font(semibold(22.0)).color(TEXT));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(ghost("Reload")).clicked() {
+                            act.push(Action::CheckReleases);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                let cur = Gpu::ALL.iter().position(|g| Some(*g) == self.gpu);
+                if let Some(i) = segmented(ui, true, &["NVIDIA", "AMD", "Intel Arc"], cur) {
+                    act.push(Action::SetGpu(Gpu::ALL[i]));
+                }
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical().id_salt("releases").auto_shrink([false, false]).show(ui, |ui| {
+                    for (i, r) in list.iter().enumerate() {
+                        let selected = self.sel.as_deref() == Some(&r.tag_name);
+                        let older = inst.is_some_and(|n| i > n);
+                        let fr = Frame::new()
+                            .fill(if selected { SURFACE } else { Color32::TRANSPARENT })
+                            .stroke(Stroke::new(1.0, if selected { BORDER_STRONG } else { Color32::TRANSPARENT }))
+                            .corner_radius(7)
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&r.tag_name).font(medium(14.0)).color(if older { MUTED } else { TEXT }));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| match inst {
+                                        Some(n) if i < n => pill(ui, Tone::Good, "New"),
+                                        Some(n) if i == n => pill(ui, Tone::Quiet, "Installed"),
+                                        _ => {}
+                                    });
+                                });
+                                ui.horizontal(|ui| {
+                                    let date = r.published_at.as_deref().map_or(String::new(), |d| d.get(..10).unwrap_or(d).to_string());
+                                    ui.label(RichText::new(date).font(mono(11.5)).color(FAINT));
+                                    if r.prerelease {
+                                        ui.label(RichText::new("pre-release").size(11.5).color(WARNING));
+                                    }
+                                });
+                            });
+                        let resp = ui.interact(fr.response.rect, egui::Id::unique(("rel", &r.tag_name)), egui::Sense::click());
+                        if resp.hovered() && !selected {
+                            ui.painter().rect_filled(fr.response.rect, 7, SURFACE.gamma_multiply(0.7));
+                        }
+                        if resp.clicked() {
+                            act.push(Action::Select(r.tag_name.clone()));
+                        }
+                    }
+                });
+            });
+        egui::CentralPanel::default().frame(Frame::new().inner_margin(Margin { left: 8, right: 0, top: 0, bottom: 0 })).show(ui, |ui| {
+            let Some(r) = self.sel.as_ref().and_then(|t| list.iter().find(|r| &r.tag_name == t)) else {
+                ui.add_space(40.0);
+                ui.label(RichText::new("Pick a release on the left.").color(MUTED));
+                return;
+            };
+            let g = self.gpu.unwrap_or(Gpu::Nvidia);
+            let pos = list.iter().position(|x| x.tag_name == r.tag_name);
+            // The action first, so the button never hides below the changelog.
+            card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&r.tag_name).font(semibold(22.0)).color(TEXT));
+                    if r.prerelease {
+                        pill(ui, Tone::Warn, "Pre-release");
+                    }
+                    match (inst, pos) {
+                        (Some(n), Some(p)) if p < n => pill(ui, Tone::Good, "Newer"),
+                        (Some(n), Some(p)) if p == n => pill(ui, Tone::Quiet, "Installed"),
+                        (Some(_), Some(_)) => pill(ui, Tone::Warn, "Older: downgrade"),
+                        _ => {}
+                    }
+                });
+                let date = r.published_at.as_deref().map_or(String::new(), |d| d.get(..10).unwrap_or(d).to_string());
+                let title = r.name.as_deref().unwrap_or("").trim();
+                ui.label(RichText::new(if title.is_empty() || title == r.tag_name { date } else { format!("{title}, {date}") }).color(MUTED));
+                ui.add_space(10.0);
+                let up = install::asset(r, g, false);
+                let full = install::asset(r, g, true);
+                let use_full = (self.full && full.is_some()) || up.is_none();
+                ui.horizontal(|ui| {
+                    let mut names: Vec<String> = Vec::new();
+                    if let Some(a) = up {
+                        names.push(format!("Update  {:.0} MB", a.size as f64 / 1e6));
+                    }
+                    if let Some(a) = full {
+                        names.push(format!("Full  {:.0} MB", a.size as f64 / 1e6));
+                    }
+                    let opts: Vec<&str> = names.iter().map(String::as_str).collect();
+                    let sel = if use_full { opts.len() - 1 } else { 0 };
+                    if let Some(i) = segmented(ui, true, &opts, Some(sel)) {
+                        act.push(Action::Full(up.is_none() || i == 1));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let newer = matches!((inst, pos), (Some(n), Some(p)) if p < n);
+                        let label = format!("Install {}", r.tag_name);
+                        let b = if newer && !r.prerelease { primary(label) } else { secondary(label) };
+                        if ui.add_enabled(self.busy.is_none() && (up.is_some() || full.is_some()), b).clicked() {
+                            act.push(Action::Full(use_full));
+                            act.push(Action::AskInstall);
+                        }
+                        ui.hyperlink_to(RichText::new("GitHub").color(MUTED), format!("https://github.com/{}/releases/tag/{}", install::REPO, r.tag_name));
+                    });
+                });
+                ui.label(
+                    RichText::new(if use_full { "Everything, including bin\\dlss, bin\\fsr and bin\\D3D12." } else { "Only the files that changed." })
+                        .size(12.0)
+                        .color(FAINT),
+                );
+            });
+            ui.add_space(14.0);
+            section(ui, "Changes");
+            egui::ScrollArea::vertical().id_salt("notes").auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_max_width(ui.available_width().min(720.0));
+                for l in r.body.as_deref().unwrap_or("").lines() {
+                    let t = l.trim_end();
+                    if t.trim().is_empty() {
+                        ui.add_space(2.0);
+                    } else if let Some(h) = t.trim_start().strip_prefix('#') {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(h.trim_start_matches('#').trim()).font(semibold(13.5)).color(TEXT));
+                    } else {
+                        ui.add(egui::Label::new(RichText::new(t.replace("**", "").replace('`', "")).color(MUTED)).wrap());
+                    }
+                }
+            });
+        });
+    }
+
+    fn nvidia(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
+        page_title(ui, "NVIDIA profile", "A bigger shader heap prevents crash 0x887A0005. Set the same way as larp.exe nv-profile.");
+        if !self.has_nvidia() {
+            ui.label(RichText::new("No NVIDIA card detected: nothing to set here.").color(MUTED));
+            return;
+        }
+        let rec = self.nv_mb;
+        let status = match &self.nv {
+            Some(Ok(Some(s))) => Some(s),
+            _ => None,
+        };
+        let idle = self.busy.is_none() && status.is_some();
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let (tone, state) = self.nv_state();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("larp.exe").font(semibold(16.0)).color(TEXT));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| pill(ui, tone, state));
+            });
+            ui.add_space(6.0);
+            match (&self.nv, status) {
+                (Some(Err(e)), _) => {
+                    ui.colored_label(DANGER, e);
+                }
+                (Some(Ok(None)), _) => {
+                    ui.label(RichText::new("No NVIDIA driver found.").color(MUTED));
+                }
+                (_, Some(s)) => {
+                    let profile = match &s.profile {
+                        Some(p) => (p.clone(), TEXT),
+                        None if s.ours_exists => (format!("in no profile (\"{}\" exists)", nv::PROFILE), DANGER),
+                        None => ("in no profile".to_string(), DANGER),
+                    };
+                    let heap = match s.heap_mb() {
+                        Some(mb) if mb >= rec => (format!("{mb} MiB"), TEXT),
+                        Some(mb) if s.heap_ok() => (format!("{mb} MiB (recommended: {rec} MiB)"), WARNING),
+                        Some(mb) => (format!("{mb} MiB (too small)"), DANGER),
+                        None => ("driver default, 512 MiB".to_string(), DANGER),
+                    };
+                    rows(ui, "nv_rows", &[("Profile", profile.0, profile.1), ("Shader heap", heap.0, heap.1), ("G-SYNC", gsync_text(s.gsync).to_string(), TEXT)]);
+                }
+                _ => {
+                    ui.spinner();
+                }
+            }
+        });
+        ui.add_space(18.0);
+        section(ui, "Shader heap");
+        ui.label(RichText::new(format!("{rec} MiB is recommended for this card (2048 MiB from 12 GB of VRAM, 1024 MiB below).")).color(MUTED));
+        let cur = status.and_then(|s| s.heap_mb()).and_then(|mb| nv::SIZES_MB.iter().position(|&x| x == mb));
+        let labels: Vec<String> = nv::SIZES_MB.iter().map(|mb| if *mb == rec { format!("{mb} MiB, recommended") } else { format!("{mb} MiB") }).collect();
+        let opts: Vec<&str> = labels.iter().map(String::as_str).collect();
+        if let Some(i) = segmented(ui, idle, &opts, cur) {
+            act.push(Action::Nv(Change { heap_mb: Some(nv::SIZES_MB[i]), gsync_off: None }));
+        }
+        ui.add_space(14.0);
+        section(ui, "G-SYNC for larp.exe");
+        ui.label(RichText::new("On leaves it to the driver's global setting. Off writes it into larp.exe's profile.").color(MUTED));
+        let off = status.is_some_and(|s| s.gsync == Gsync::Off);
+        if let Some(i) = segmented(ui, idle, &["On", "Off"], status.map(|_| usize::from(off))) {
+            act.push(Action::Nv(Change { heap_mb: None, gsync_off: Some(i == 1) }));
+        }
+        ui.add_space(16.0);
+        if let Some(s) = status {
+            let v = |x: Option<u32>| x.map_or("unset".to_string(), |v| v.to_string());
+            ui.label(
+                RichText::new(format!(
+                    "0x001ABC0F = {}    VRR_MODE 0x1194F158 = {}    VRR_APP_OVERRIDE 0x10A879CF = {}",
+                    s.heap.map_or("unset".into(), |b| format!("0x{b:08X}")),
+                    v(s.vrr.0),
+                    v(s.vrr.1)
+                ))
+                .font(mono(11.5))
+                .color(FAINT),
+            );
+        }
+        ui.label(RichText::new("Changes need administrator rights; Windows asks once per change. Check again after an NVIDIA driver update.").size(12.0).color(FAINT));
+    }
+
+    fn framegen(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
+        page_title(ui, "Frame generation", "Streamline replaces larp's NGX path for DLSS frame generation, which stutters from 3x on RTX 50 (larpcity/larp#3757).");
+        if !self.has_nvidia() {
+            ui.colored_label(WARNING, "No NVIDIA card detected: Streamline is for RTX 40 and RTX 50 cards.");
+        }
+        let Some(f) = &self.fg else {
+            ui.spinner();
+            return;
+        };
+        let idle = self.busy.is_none();
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let (tone, state) = self.fg_state();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Backend").font(semibold(16.0)).color(TEXT));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| pill(ui, tone, state));
+            });
+            ui.add_space(6.0);
+            let layout = if f.user_ps1 {
+                ("New: own lines in user.ps1".to_string(), TEXT)
+            } else if f.launch == Launch::Unknown {
+                ("bin\\launch.ps1 is missing or unknown".to_string(), DANGER)
+            } else {
+                ("Old: own lines in bin\\launch.ps1, an update replaces it".to_string(), WARNING)
+            };
+            let mult = f.multiplier.as_ref().map_or("larp's default".to_string(), |(v, s)| {
+                format!("{v} ({})", if *s == Source::Menu { "F10 setting" } else { s.label() })
+            });
+            rows(ui, "fg_rows", &[("Set in", f.source.label().to_string(), TEXT), ("Multiplier", mult, TEXT), ("Layout", layout.0, layout.1)]);
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let sel = match f.launch {
+                    Launch::Ngx => Some(0),
+                    Launch::Streamline => Some(1),
+                    Launch::Unknown => None,
+                };
+                if let Some(i) = segmented(ui, idle && f.launch != Launch::Unknown, &["NGX", "Streamline"], sel) {
+                    act.push(if i == 1 { Action::FgApply } else { Action::FgRevert });
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if f.launch == Launch::Streamline && !f.done() {
+                        if ui.add_enabled(idle, primary("Download missing files")).clicked() {
+                            act.push(Action::FgApply);
+                        }
+                    } else if f.launch == Launch::Streamline && ui.add_enabled(idle, secondary("Verify files")).clicked() {
+                        act.push(Action::FgApply);
+                    }
+                });
+            });
+        });
+        ui.add_space(18.0);
+        section(ui, "Files in bin\\streamline");
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Grid::new("fg_files").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
+                for (name, st) in &f.files {
+                    ui.label(RichText::new(*name).font(mono(12.5)).color(TEXT));
+                    let tone = match st {
+                        FileState::Ok | FileState::OtherSigned => Tone::Good,
+                        FileState::Outdated => Tone::Warn,
+                        FileState::Bad | FileState::Missing => Tone::Bad,
+                    };
+                    pill(ui, tone, st.label());
+                    ui.end_row();
+                }
+            });
+        });
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!(
+                "Missing files come from NVIDIA's Streamline SDK {} on GitHub (about 265 MB, SHA-256 pinned); only the five sl.* DLLs are copied. \
+                 nvngx_dlssg.dll comes from bin\\dlss. If it shows as outdated after a full update, verify the files.",
+                fgfix::SDK_VERSION
+            ))
+            .size(12.0)
+            .color(FAINT),
+        );
+    }
+
+    fn game_tab(&mut self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
+        page_title(ui, "Game folder", &format!("The folder with {}, kept in game-dir.txt.", install::GAME_EXE));
+        let (tone, state) = self.game_state();
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("game-dir.txt").font(semibold(16.0)).color(TEXT));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| pill(ui, tone, state));
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 190.0).max(240.0);
+                ui.add(egui::TextEdit::singleline(&mut self.game_input).font(mono(12.5)).desired_width(w).margin(Margin::symmetric(10, 7)));
+                if cfg!(windows) && ui.add(secondary("Browse")).clicked() {
+                    act.push(Action::PickGameDir);
+                }
+                if ui.add(primary("Save")).clicked() {
+                    act.push(Action::SaveGameDir);
+                }
+            });
+        });
+    }
+
+    fn no_root(&mut self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
+        page_title(ui, "Choose your Larp folder", "The folder that holds bin\\larp.exe. Next time, put vi-tools.exe in it and it opens right away.");
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 190.0).max(240.0);
+                ui.add(egui::TextEdit::singleline(&mut self.root_input).font(mono(12.5)).hint_text("E:\\Games\\Larp").desired_width(w).margin(Margin::symmetric(10, 7)));
+                if cfg!(windows) && ui.add(secondary("Browse")).clicked() {
+                    act.push(Action::PickRoot);
+                }
+                if ui.add(primary("Open")).clicked() {
+                    act.push(Action::UseRoot);
+                }
+            });
+        });
+    }
+
+    /// The bottom bar: progress or the last message, the full log when opened.
+    fn status_bar(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
+        ui.horizontal(|ui| {
+            if let Some((label, done, total)) = &self.progress {
+                let f = if *total > 0 { *done as f32 / *total as f32 } else { 0.0 };
+                let text = if *total > 1_000_000 {
+                    format!("{label}  {:.1} / {:.1} MB", *done as f64 / 1e6, *total as f64 / 1e6)
+                } else {
+                    format!("{label}  {done} / {total}")
+                };
+                ui.label(RichText::new(text).font(mono(12.0)).color(MUTED));
+                ui.add(egui::ProgressBar::new(f).desired_height(4.0).desired_width((ui.available_width() - 120.0).max(120.0)).fill(SUCCESS).corner_radius(2));
+            } else if let Some(b) = &self.busy {
+                ui.spinner();
+                ui.label(RichText::new(b).color(MUTED));
+            } else if let Some((l, s)) = self.log.last() {
+                ui.label(RichText::new(s).color(level_color(*l)));
+            } else {
+                ui.label(RichText::new("Ready").color(FAINT));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(ghost(if self.log_open { "Hide log" } else { "Log" })).clicked() {
+                    act.push(Action::ToggleLog);
+                }
+            });
+        });
+        if self.log_open {
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().id_salt("log").stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+                for (l, s) in &self.log {
+                    ui.label(RichText::new(s).font(mono(11.5)).color(level_color(*l)));
+                }
+            });
+        }
+    }
+
+    fn modals(&self, ctx: &egui::Context, act: &mut Vec<Action>) {
+        let frame = Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, BORDER)).corner_radius(10).inner_margin(Margin::same(22));
+        if let Some(q) = &self.question {
+            egui::Modal::new(egui::Id::unique("question")).backdrop_color(Color32::from_black_alpha(170)).frame(frame).show(ctx, |ui| {
+                ui.set_max_width(480.0);
+                ui.label(RichText::new("You both changed this file").font(semibold(16.0)).color(TEXT));
+                ui.add_space(4.0);
+                ui.label(RichText::new(&q.file).font(mono(12.5)).color(TEXT));
+                ui.label(
+                    RichText::new(if q.has_base {
+                        "The new version changes it too and the two could not be merged."
+                    } else {
+                        "The new version changes it too, and there is no copy of the old version to compare."
+                    })
+                    .color(MUTED),
+                );
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui.add(primary("Use the new version")).clicked() {
+                        act.push(Action::Answer(true));
+                    }
+                    if ui.add(secondary("Keep mine")).clicked() {
+                        act.push(Action::Answer(false));
+                    }
+                });
+                ui.label(RichText::new("Your version goes to the backup either way.").size(12.0).color(FAINT));
+            });
+        } else if self.confirm {
+            let tag = self.sel.clone().unwrap_or_default();
+            let root = self.root.as_ref().map_or(String::new(), |r| r.display().to_string());
+            let m = egui::Modal::new(egui::Id::unique("confirm")).backdrop_color(Color32::from_black_alpha(170)).frame(frame).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(RichText::new(format!("Install {tag}?")).font(semibold(16.0)).color(TEXT));
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("{} package into", if self.full { "Full" } else { "Update" })).color(MUTED));
+                ui.label(RichText::new(root).font(mono(12.5)).color(TEXT));
+                ui.add_space(4.0);
+                ui.label(RichText::new("Close the game first. Saves, cache, settings and user.ps1 stay; replaced files go to .larp-updater\\backup.").size(12.0).color(FAINT));
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui.add(primary("Install")).clicked() {
+                        act.push(Action::Install);
+                    }
+                    if ui.add(secondary("Cancel")).clicked() {
+                        act.push(Action::CancelInstall);
+                    }
+                });
+            });
+            if m.should_close() {
+                act.push(Action::CancelInstall);
+            }
+        }
+    }
+}
+
+impl App {
+    /// VI Tools' version and update state in one pill; a click checks GitHub again.
+    fn version_pill(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
+        let version = format!("v{}", update::CURRENT_VERSION);
+        let (text, dot, hint) = match &self.self_check {
+            SelfCheck::Unknown => (version, MUTED, "Check for updates".to_owned()),
+            SelfCheck::Checking => ("Checking".to_owned(), MUTED, "Asking GitHub for the latest release".to_owned()),
+            SelfCheck::Current => (version, SUCCESS, "Up to date. Click to check again.".to_owned()),
+            SelfCheck::Available(v) => (format!("v{v}"), TEXT, format!("VI Tools {v} is available. Click to see what changed.")),
+            SelfCheck::Failed(e) => (version, WARNING, format!("Update check failed: {e}\nClick to try again.")),
+        };
+        let available = matches!(self.self_check, SelfCheck::Available(_));
+        let mut job = egui::text::LayoutJob::default();
+        // The leading space leaves room for the dot.
+        job.append(&text, 12.0, egui::text::TextFormat::simple(mono(11.0), if available { TEXT } else { MUTED }));
+        let pill = egui::Button::new(job)
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0, if available { BORDER_STRONG } else { BORDER }))
+            .corner_radius(CornerRadius::same(255))
+            .min_size(vec2(0.0, 24.0));
+        let checking = matches!(self.self_check, SelfCheck::Checking);
+        let resp = ui.add_enabled(!checking, pill).on_hover_text(hint);
+        let dot_at = egui::pos2(resp.rect.left() + ui.spacing().button_padding.x + 4.0, resp.rect.center().y);
+        if checking {
+            egui::Spinner::new().size(9.0).color(MUTED).paint_at(ui, egui::Rect::from_center_size(dot_at, vec2(9.0, 9.0)));
+        } else {
+            ui.painter().circle_filled(dot_at, 3.0, dot);
+        }
+        if resp.clicked() {
+            act.push(Action::CheckSelf);
+        }
+    }
+
+    /// The offer of a new VI Tools, as Unscene's.
+    fn self_update_dialog(&self, ctx: &egui::Context, act: &mut Vec<Action>) {
+        let Some((release, state)) = &self.self_update else { return };
+        let downloading = matches!(state, SelfState::Downloading(_));
+        let frame = Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, BORDER)).corner_radius(10).inner_margin(Margin::same(22));
+        let m = egui::Modal::new(egui::Id::unique("self_update")).backdrop_color(Color32::from_black_alpha(170)).frame(frame).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.label(RichText::new("Update available").font(semibold(16.0)).color(TEXT));
+            ui.label(RichText::new(format!("VI Tools {} is out. You have {}.", release.version, update::CURRENT_VERSION)).color(MUTED));
+            ui.add_space(12.0);
+            ui.label(RichText::new("Changelog").font(medium(12.0)).color(MUTED));
+            Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).corner_radius(6).inner_margin(Margin::same(12)).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(240.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for l in release.notes.lines() {
+                        let t = l.trim_end();
+                        if let Some(h) = t.trim_start().strip_prefix('#') {
+                            ui.label(RichText::new(h.trim_start_matches('#').trim()).font(semibold(13.0)).color(TEXT));
+                        } else if !t.trim().is_empty() {
+                            ui.add(egui::Label::new(RichText::new(t.replace("**", "").replace('`', "")).color(MUTED)).wrap());
+                        }
+                    }
+                });
+            });
+            ui.add_space(12.0);
+            match state {
+                SelfState::Offered => {}
+                SelfState::Downloading(p) => {
+                    ui.add(egui::ProgressBar::new(*p).desired_height(4.0).fill(SUCCESS).corner_radius(2));
+                    ui.label(RichText::new(format!("Downloading {:.0}%", p * 100.0)).font(mono(12.0)).color(MUTED));
+                }
+                SelfState::Failed(e) => {
+                    ui.label(RichText::new(e).color(DANGER));
+                }
+            }
+            ui.horizontal(|ui| {
+                if ui.add(ghost("View on GitHub")).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(release.page.clone()));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = if matches!(state, SelfState::Failed(_)) { "Try again" } else { "Update now" };
+                    let busy = self.busy.is_some();
+                    let r = ui.add_enabled(!downloading && !busy, primary(label).min_size(vec2(110.0, 32.0))).on_disabled_hover_text("Available when the current task has finished");
+                    if r.clicked() {
+                        act.push(Action::SelfUpdateNow);
+                    }
+                    if ui.add_enabled(!downloading, ghost("Later")).clicked() {
+                        act.push(Action::SelfLater);
+                    }
+                });
+            });
+        });
+        if m.should_close() && !downloading {
+            act.push(Action::SelfLater);
+        }
+    }
+}
+
+fn gsync_text(g: Gsync) -> &'static str {
+    match g {
+        Gsync::Off => "Off (in the profile)",
+        Gsync::On => "On (forced in the profile)",
+        Gsync::Driver => "On (driver setting)",
+    }
+}
+
+#[cfg(windows)]
+fn pick_folder() -> Option<PathBuf> {
+    rfd::FileDialog::new().pick_folder()
+}
+
+#[cfg(not(windows))]
+fn pick_folder() -> Option<PathBuf> {
+    None
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll();
+        // Back in the window: the driver profile or the folder may have changed meanwhile.
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if focused && !self.focused && self.busy.is_none() {
+            self.check_all();
+        }
+        self.focused = focused;
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let mut act = Vec::new();
+        egui::Panel::bottom("status")
+            .resizable(false)
+            .exact_size(if self.log_open { 220.0 } else { 44.0 })
+            .frame(Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).inner_margin(Margin::symmetric(20, 10)))
+            .show(ui, |ui| self.status_bar(ui, &mut act));
+        egui::Panel::left("nav")
+            .resizable(false)
+            .exact_size(SIDEBAR)
+            .show_separator_line(false)
+            .frame(Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).inner_margin(Margin::same(14)))
+            .show(ui, |ui| {
+                egui::Panel::bottom("nav_bottom").resizable(false).show_separator_line(false).frame(Frame::new()).show(ui, |ui| self.sidebar_card(ui, &mut act));
+                self.sidebar(ui, &mut act);
+            });
+        egui::CentralPanel::default().frame(Frame::new().fill(BG).inner_margin(Margin { left: 30, right: 30, top: 24, bottom: 16 })).show(ui, |ui| {
+            if self.root.is_none() {
+                self.no_root(ui, &mut act);
+                return;
+            }
+            if self.tab == Tab::Releases {
+                self.releases(ui, &mut act);
+                return;
+            }
+            egui::ScrollArea::vertical().id_salt("main").auto_shrink([false, false]).show(ui, |ui| match self.tab {
+                Tab::Overview => self.overview(ui, &mut act),
+                Tab::Nvidia => self.nvidia(ui, &mut act),
+                Tab::Framegen => self.framegen(ui, &mut act),
+                Tab::Game => self.game_tab(ui, &mut act),
+                Tab::Releases => {}
+            });
+        });
+        self.modals(&ctx, &mut act);
+        if self.question.is_none() && !self.confirm {
+            self.self_update_dialog(&ctx, &mut act);
+        }
+        for a in act {
+            self.run(a);
+        }
+    }
+}

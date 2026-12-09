@@ -1,0 +1,117 @@
+//! Background jobs: they run on their own thread and talk to the window through `Event`s.
+use std::error::Error;
+use std::sync::mpsc::{channel, Sender};
+use std::time::{Duration, Instant};
+
+use crate::fgfix::FgStatus;
+use crate::install::Release;
+use crate::nv;
+
+pub type R<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Level {
+    Info,
+    Ok,
+    Warn,
+    Error,
+}
+
+/// A file both the player and the new version changed that could not be merged.
+pub struct Question {
+    pub file: String,
+    pub has_base: bool,
+    pub reply: Sender<bool>,
+}
+
+pub enum Event {
+    Log(Level, String),
+    /// None ends the progress bar.
+    Progress(Option<(String, u64, u64)>),
+    Releases(Result<Vec<Release>, String>),
+    Ask(Question),
+    /// Ok(None): no NVIDIA driver.
+    Nv(Result<Option<nv::Status>, String>),
+    Fg(FgStatus),
+    Done(String, Result<String, String>),
+    /// VI Tools' own update check; `manual` checks report errors, the one at start stays quiet.
+    SelfChecked { manual: bool, result: Result<Option<crate::update::Release>, String> },
+    SelfProgress(f32),
+    SelfInstalled(std::path::PathBuf),
+    SelfFailed(String),
+}
+
+#[derive(Clone)]
+pub struct Worker {
+    tx: Sender<Event>,
+    ctx: eframe::egui::Context,
+}
+
+impl Worker {
+    pub fn new(tx: Sender<Event>, ctx: eframe::egui::Context) -> Self {
+        Self { tx, ctx }
+    }
+
+    pub fn send(&self, e: Event) {
+        let _ = self.tx.send(e);
+        self.ctx.request_repaint();
+    }
+
+    pub fn log(&self, s: impl Into<String>) {
+        self.send(Event::Log(Level::Info, s.into()));
+    }
+
+    pub fn ok(&self, s: impl Into<String>) {
+        self.send(Event::Log(Level::Ok, s.into()));
+    }
+
+    pub fn warn(&self, s: impl Into<String>) {
+        self.send(Event::Log(Level::Warn, s.into()));
+    }
+
+    pub fn progress(&self, label: &str, done: u64, total: u64) {
+        self.send(Event::Progress(Some((label.to_string(), done, total))));
+    }
+
+    /// Blocks the job until the player answered in the window. A closed window counts as "keep mine".
+    pub fn ask(&self, file: &str, has_base: bool) -> bool {
+        let (reply, rx) = channel();
+        self.send(Event::Ask(Question { file: file.to_string(), has_base, reply }));
+        rx.recv().unwrap_or(false)
+    }
+
+    /// Runs `f` on a new thread; its result arrives as `Event::Done(label, ..)`.
+    pub fn spawn(&self, label: &str, f: impl FnOnce(&Worker) -> R<String> + Send + 'static) {
+        let w = self.clone();
+        let label = label.to_string();
+        std::thread::spawn(move || {
+            let r = f(&w).map_err(|e| e.to_string());
+            w.send(Event::Progress(None));
+            w.send(Event::Done(label, r));
+        });
+    }
+
+    /// Runs a read-only job whose result is its own event.
+    pub fn spawn_quiet(&self, f: impl FnOnce(&Worker) + Send + 'static) {
+        let w = self.clone();
+        std::thread::spawn(move || f(&w));
+    }
+}
+
+/// Limits progress events to a few a second.
+pub struct Throttle(Instant);
+
+impl Throttle {
+    pub fn new() -> Self {
+        Self(Instant::now() - Duration::from_secs(1))
+    }
+
+    pub fn due(&mut self) -> bool {
+        if self.0.elapsed() >= Duration::from_millis(100) {
+            self.0 = Instant::now();
+            true
+        } else {
+            false
+        }
+    }
+}
