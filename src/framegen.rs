@@ -361,24 +361,23 @@ pub fn status(root: &Path, gen: Gen) -> MfgStatus {
         }
         _ => {}
     }
-    // The F10 values every route needs.
-    let want_gen = gen.generator();
-    let gen_ok = match gen {
-        Gen::OlderNvidia | Gen::Other | Gen::Unknown => generator.as_deref().is_some_and(|g| g == "mvfg" || g == "fsr" || g == "ditto"),
-        _ => generator.as_deref() == Some(want_gen),
+    // The F10 values every route needs. larp's "default" for both is "DLSS where the card has it,
+    // else FSR" (larp-game settings.rs): DLSS on RTX 40/50; on RTX 20/30 only the upscaler, since
+    // DLSS-G does not start there, so OptiScaler's route has to name DLSS as the generator.
+    let shown = |v: &Option<String>, dflt: &str| v.clone().unwrap_or(format!("default ({dflt})"));
+    let (gen_ok, gen_what, gen_default) = match gen {
+        Gen::Rtx50 | Gen::Rtx40 => (generator.as_deref().is_none_or(|g| g == "dlss"), "DLSS", "DLSS"),
+        Gen::Rtx2030 => (generator.as_deref() == Some("dlss"), "DLSS (set, not default)", "FSR on this card"),
+        _ => (generator.as_deref().is_none_or(|g| g != "dlss"), "MVFG or FSR", "FSR"),
     };
-    needs.push(Need { what: format!("F10 frame generator: {}", if want_gen == "dlss" { "DLSS" } else { "MVFG or FSR" }), ok: gen_ok, detail: generator.clone().unwrap_or("default".into()) });
-    let up_ok = match gen.upscaler() {
-        "dlss" => upscaler.as_deref() == Some("dlss"),
-        _ => upscaler.as_deref().is_some_and(|u| u != "off"),
+    needs.push(Need { what: format!("F10 frame generator: {gen_what}"), ok: gen_ok, detail: shown(&generator, gen_default) });
+    let (up_ok, up_what, up_default) = match gen {
+        Gen::Rtx50 | Gen::Rtx40 | Gen::Rtx2030 => (upscaler.as_deref().is_none_or(|u| u == "dlss"), "DLSS", "DLSS"),
+        _ => (upscaler.as_deref() != Some("off"), "FSR or another upscaler", "FSR"),
     };
-    needs.push(Need {
-        what: format!("F10 upscaler: {}", if gen.upscaler() == "dlss" { "DLSS" } else { "FSR or DLSS" }),
-        ok: up_ok,
-        detail: upscaler.clone().unwrap_or("default".into()),
-    });
+    needs.push(Need { what: format!("F10 upscaler: {up_what}"), ok: up_ok, detail: shown(&upscaler, up_default) });
     let mult_ok = multiplier.as_deref().is_some_and(|m| m != "off");
-    needs.push(Need { what: "F10 frame generation on".into(), ok: mult_ok, detail: multiplier.clone().unwrap_or("default".into()) });
+    needs.push(Need { what: "F10 frame generation on".into(), ok: mult_ok, detail: multiplier.clone().unwrap_or("default (off)".into()) });
 
     MfgStatus { gen, needs, has_settings: settings_file(root).is_some(), installed: read_manifest(root) }
 }
