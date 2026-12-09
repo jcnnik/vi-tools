@@ -33,11 +33,14 @@ pub fn adapters() -> Vec<Adapter> {
             continue;
         }
         let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
-        out.push(Adapter {
-            name: String::from_utf16_lossy(&d.Description[..end]).trim().to_string(),
-            vendor: d.VendorId,
-            vram: d.DedicatedVideoMemory as u64,
-        });
+        let name = String::from_utf16_lossy(&d.Description[..end]).trim().to_string();
+        let vram = d.DedicatedVideoMemory as u64;
+        // A virtual display driver (MuMuPlayer, Parsec, ...) repeats its render card under a new LUID.
+        // shortcut: two real cards of the same model also collapse into one entry; fine for a label.
+        if out.iter().any(|o: &Adapter| o.name == name && o.vram == vram) {
+            continue;
+        }
+        out.push(Adapter { name, vendor: d.VendorId, vram });
     }
     out
 }
