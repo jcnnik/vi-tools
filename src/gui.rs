@@ -1296,7 +1296,7 @@ impl App {
                 if ui.add_enabled(idle && self.root.is_some(), b).clicked() {
                     act.push(Action::FgSetup);
                 }
-                if gen == Gen::Rtx2030 && self.mfg.as_ref().is_some_and(|m| !m.installed.is_empty()) && ui.add_enabled(idle, secondary("Remove")).clicked() {
+                if matches!(gen, Gen::Rtx2030 | Gen::Rtx40) && self.mfg.as_ref().is_some_and(|m| !m.installed.is_empty()) && ui.add_enabled(idle, secondary("Remove")).clicked() {
                     act.push(Action::FgRemove);
                 }
             });
@@ -1701,7 +1701,7 @@ impl App {
 fn route_text(g: Gen) -> String {
     match g {
         Gen::Rtx50 => "RTX 50: DLSS frame generation 2x to 6x works as it is.".into(),
-        Gen::Rtx40 => "RTX 40: DLSS frame generation 2x as it is; 3x to 6x with larp's built-in MFG Unlocker.".into(),
+        Gen::Rtx40 => format!("RTX 40: DLSS frame generation 2x as it is; 3x to 6x with MFG Unlocker {} through NVIDIA Streamline.", framegen::MFG_VERSION),
         Gen::Rtx2030 => format!(
             "RTX 20/30: DLSS-G does not start on these cards. OptiScaler {} makes the frames with Intel's XeSS frame generation, MFG Unlocker {} raises it past 2x, and larp hands it over through NVIDIA Streamline.",
             framegen::OPTI_VERSION,
@@ -1720,7 +1720,11 @@ fn setup_note(g: Gen) -> String {
             framegen::MFG_VERSION,
             fgfix::SDK_VERSION
         ),
-        Gen::Rtx40 => "Sets LARP_MFG_UNLOCKER = 1 for 3x and more, and the F10 values: upscaler DLSS, frame generator DLSS, Reflex on. Nothing is downloaded.".into(),
+        Gen::Rtx40 => format!(
+            "Downloads MFG Unlocker {} (about 5 MB, unsigned) as bin\\winmm.dll and NVIDIA Streamline {} (about 265 MB), each checked against a pinned SHA-256, so that 3x to 6x can be switched on in the game, and sets LARP_MFG_UNLOCKER and LARP_FG_BACKEND. Also the F10 values: upscaler DLSS, frame generator DLSS, Reflex on. Remove takes it all away again. In the game, Backspace opens MFG Unlocker's menu.",
+            framegen::MFG_VERSION,
+            fgfix::SDK_VERSION
+        ),
         Gen::Rtx50 => "Sets the F10 values: upscaler DLSS, frame generator DLSS, Reflex on. Nothing is downloaded.".into(),
         _ => "Sets the F10 values: upscaler FSR, frame generator MVFG. Nothing is downloaded.".into(),
     }

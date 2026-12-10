@@ -1,8 +1,9 @@
 //! Frame generation set up for the card in this PC, as LarpCity's FRAME-GENERATION.md describes it:
 //!
 //! - RTX 50: DLSS frame generation 2x to 6x as it is.
-//! - RTX 40: DLSS 2x as it is; 3x to 6x with larp's built-in MFG Unlocker (`LARP_MFG_UNLOCKER=1`),
-//!   which needs DLSS-G 310.7 or newer in bin\dlss.
+//! - RTX 40: DLSS 2x as it is; MFG Unlocker as bin\winmm.dll and Streamline for 3x to 6x, always installed, as on
+//!   RTX 20/30 but without OptiScaler. larp's built-in unlocker left players at 2x. DLSS-G 310.7 or
+//!   newer in bin\dlss.
 //! - RTX 20/30: DLSS-G does not start there. OptiScaler answers in its place with Intel's XeSS
 //!   frame generation, MFG Unlocker raises that past 2x, and larp hands frame generation to
 //!   Streamline (`LARP_MFG_UNLOCKER=1`, `LARP_FG_BACKEND=streamline`). LarpCity ships none of these
@@ -351,6 +352,21 @@ pub fn status(root: &Path, gen: Gen) -> MfgStatus {
     let multiplier = scripts.effective("larp_frame_generation", setting(root, "frame_generation")).map(|(v, _)| v);
     let mut needs = Vec::new();
     let on = |v: &Option<String>| v.as_deref().is_some_and(|v| v == "1" || v == "on" || v == "true");
+    // MFG Unlocker's DLL where larp looks for it, Streamline, larp's switches and what larp made of them.
+    let unlocker_needs = |needs: &mut Vec<Need>| {
+        let (ok, detail) = dll_state(&bin(root).join(MFG_DLL.1), MFG_DLL.2);
+        let alt = ["bin\\mfg\\winmm.dll", "bin\\mfg\\MFGUnlocker.dll", "mfg\\winmm.dll", "mfg\\MFGUnlocker.dll"].into_iter().find(|p| root.join(p).is_file());
+        let detail = match alt {
+            Some(p) if !ok => format!("present as {p}"),
+            _ => detail,
+        };
+        needs.push(Need { what: format!("MFG Unlocker {MFG_VERSION} (bin\\winmm.dll)"), ok: ok || alt.is_some(), detail });
+        needs.push(streamline_need(root));
+        needs.push(Need { what: "LARP_MFG_UNLOCKER = 1".into(), ok: on(&unlocker), detail: unlocker.clone().unwrap_or("not set".into()) });
+        let sl = backend.as_deref().is_some_and(|b| b == "streamline" || b == "sl");
+        needs.push(Need { what: "LARP_FG_BACKEND = streamline".into(), ok: sl, detail: backend.clone().unwrap_or("not set".into()) });
+        needs.extend(last_start(root));
+    };
 
     match gen {
         Gen::Rtx40 => {
@@ -367,17 +383,8 @@ pub fn status(root: &Path, gen: Gen) -> MfgStatus {
                     None => "bin\\dlss\\nvngx_dlssg.dll missing: install the full package".into(),
                 },
             });
-            let above_2x = multiplier.as_deref().and_then(|m| m.trim_end_matches('x').parse::<u8>().ok()).is_some_and(|m| m > 2);
-            let ok = on(&unlocker) || !above_2x;
-            let detail = if on(&unlocker) { "on" } else if above_2x { "off" } else { "not needed for 2x" };
-            needs.push(Need { what: "Built-in MFG Unlocker (for 3x to 6x)".into(), ok, detail: detail.into() });
-            // With the Streamline backend larp loads DLSS-G from bin\streamline, not bin\dlss.
-            if backend.as_deref().is_some_and(|b| b == "streamline" || b == "sl") {
-                needs.push(streamline_need(root));
-            }
-            if on(&unlocker) || above_2x {
-                needs.extend(last_start(root));
-            }
+            // Always, whatever the multiplier is now: switching to 3x in the game has to work at once.
+            unlocker_needs(&mut needs);
         }
         Gen::Rtx2030 => {
             for (_, dst, hash) in OPTI_FILES.iter().filter(|f| f.0 != "OptiScaler.ini") {
@@ -392,14 +399,7 @@ pub fn status(root: &Path, gen: Gen) -> MfgStatus {
                 ok: ini_ok,
                 detail: if ini.is_none() { "missing".into() } else if ini_ok { "set".into() } else { "not set for larp".into() },
             });
-            let (ok, detail) = dll_state(&bin(root).join(MFG_DLL.1), MFG_DLL.2);
-            let alt = ["mfg\\winmm.dll", "mfg\\MFGUnlocker.dll"].iter().any(|p| bin(root).join(p).is_file());
-            needs.push(Need { what: format!("MFG Unlocker {MFG_VERSION} (winmm.dll)"), ok: ok || alt, detail: if alt && !ok { "present in bin\\mfg".into() } else { detail } });
-            needs.push(streamline_need(root));
-            needs.push(Need { what: "LARP_MFG_UNLOCKER = 1".into(), ok: on(&unlocker), detail: unlocker.clone().unwrap_or("not set".into()) });
-            let sl = backend.as_deref().is_some_and(|b| b == "streamline" || b == "sl");
-            needs.push(Need { what: "LARP_FG_BACKEND = streamline".into(), ok: sl, detail: backend.clone().unwrap_or("not set".into()) });
-            needs.extend(last_start(root));
+            unlocker_needs(&mut needs);
         }
         _ => {}
     }
@@ -451,7 +451,7 @@ pub fn setup(root: &Path, gen: Gen, mult: u8, w: &Worker) -> R<String> {
         return Err("larp.exe is running: close the game first".into());
     }
     match gen {
-        Gen::Rtx2030 => setup_2030(root, mult, w)?,
+        Gen::Rtx2030 => setup_unlocker(root, mult, true, w)?,
         Gen::Rtx40 => {
             let dll = bin(root).join("dlss").join(fgfix::DLSSG);
             if !dll.is_file() {
@@ -460,16 +460,9 @@ pub fn setup(root: &Path, gen: Gen, mult: u8, w: &Worker) -> R<String> {
             if file_version(&dll).is_some_and(|v| [v[0], v[1]] < DLSSG_MIN) {
                 return Err("bin\\dlss\\nvngx_dlssg.dll is older than 310.7: install the latest full package first".into());
             }
-            if mult > 2 {
-                fgfix::set_var(root, "LARP_MFG_UNLOCKER", Some("1"))?;
-                w.log("Built-in MFG Unlocker on (LARP_MFG_UNLOCKER = 1).");
-            }
-            // With the Streamline backend larp loads DLSS-G from bin\streamline, so that has to be complete too.
-            let backend = fgfix::scripts(root).0.effective("larp_fg_backend", fgfix::menu_value(root, "fg_backend"));
-            if backend.is_some_and(|(b, _)| b == "streamline" || b == "sl") {
-                w.log("Streamline backend is on: checking bin\\streamline ...");
-                fgfix::ensure_streamline(root, w)?;
-            }
+            // larp's built-in unlocker left RTX 40 players at 2x; MFG Unlocker itself gets past it. Installed
+            // at 2x too, so that 3x and more can be switched on in the game later.
+            setup_unlocker(root, mult, false, w)?;
         }
         _ => {}
     }
@@ -477,7 +470,8 @@ pub fn setup(root: &Path, gen: Gen, mult: u8, w: &Worker) -> R<String> {
     Ok(format!("{} set up for {mult}x. Start the game; frames are generated once a save is loaded.", gen.label()))
 }
 
-fn setup_2030(root: &Path, mult: u8, w: &Worker) -> R<()> {
+/// MFG Unlocker as winmm.dll, Streamline and larp's switches; on RTX 20/30 (`opti`) OptiScaler first.
+fn setup_unlocker(root: &Path, mult: u8, opti: bool, w: &Worker) -> R<()> {
     // Checked first: failing at Streamline after step 2 left OptiScaler and the unlocker in bin\ with
     // nothing for them to answer, and larp's switches unset.
     fgfix::check_streamline_source(root)?;
@@ -490,50 +484,54 @@ fn setup_2030(root: &Path, mult: u8, w: &Worker) -> R<()> {
         }
     };
 
-    // 1. OptiScaler: the five files larp needs, out of its 7z.
-    let need_opti = OPTI_FILES.iter().any(|(_, dst, hash)| *dst != "OptiScaler.ini" && !sha256_file(&b.join(dst)).is_ok_and(|h| h == *hash))
-        || !b.join("OptiScaler.ini").is_file();
     let tmp = std::env::temp_dir().join("vi-tools-framegen");
     fs::create_dir_all(&tmp)?;
-    if need_opti {
-        let p = tmp.join(format!("optiscaler-{OPTI_VERSION}.7z"));
-        w.log(format!("[1/5] Downloading OptiScaler {OPTI_VERSION} from GitHub (about 70 MB) ..."));
-        fetch(OPTI_URL, &p, Some(OPTI_SHA256), OPTI_SIZE, &format!("OptiScaler {OPTI_VERSION}"), w)?;
-        let files = extract_7z(&p, &OPTI_FILES.iter().map(|f| f.0).collect::<Vec<_>>())?;
-        for (src, _, hash) in OPTI_FILES {
-            let data = files.iter().find(|f| f.0 == src).map(|f| &f.1).ok_or(format!("{src} is not in the OptiScaler archive"))?;
-            if sha256(data) != hash {
-                return Err(format!("{src} in the OptiScaler archive has the wrong checksum: nothing copied").into());
-            }
-        }
-        for (src, dst, _) in OPTI_FILES {
-            // The player's own OptiScaler.ini stays if there is one; only its frame generation keys change.
-            if dst == "OptiScaler.ini" && b.join(dst).is_file() {
-                continue;
-            }
-            backup(root, dst, &back)?;
-            fgfix::make_writable(&b.join(dst));
-            let data = &files.iter().find(|f| f.0 == src).unwrap().1;
-            fs::write(b.join(dst), data)?;
-            note(dst);
-            w.log(format!("      {dst}"));
-        }
+    // 1. OptiScaler (RTX 20/30 only): the five files larp needs, out of its 7z.
+    if !opti {
+        w.log("[1/5] OptiScaler: not needed on this card.");
     } else {
-        w.log(format!("[1/5] OptiScaler {OPTI_VERSION} is already there."));
+        let need_opti = OPTI_FILES.iter().any(|(_, dst, hash)| *dst != "OptiScaler.ini" && !sha256_file(&b.join(dst)).is_ok_and(|h| h == *hash))
+            || !b.join("OptiScaler.ini").is_file();
+        if need_opti {
+            let p = tmp.join(format!("optiscaler-{OPTI_VERSION}.7z"));
+            w.log(format!("[1/5] Downloading OptiScaler {OPTI_VERSION} from GitHub (about 70 MB) ..."));
+            fetch(OPTI_URL, &p, Some(OPTI_SHA256), OPTI_SIZE, &format!("OptiScaler {OPTI_VERSION}"), w)?;
+            let files = extract_7z(&p, &OPTI_FILES.iter().map(|f| f.0).collect::<Vec<_>>())?;
+            for (src, _, hash) in OPTI_FILES {
+                let data = files.iter().find(|f| f.0 == src).map(|f| &f.1).ok_or(format!("{src} is not in the OptiScaler archive"))?;
+                if sha256(data) != hash {
+                    return Err(format!("{src} in the OptiScaler archive has the wrong checksum: nothing copied").into());
+                }
+            }
+            for (src, dst, _) in OPTI_FILES {
+                // The player's own OptiScaler.ini stays if there is one; only its frame generation keys change.
+                if dst == "OptiScaler.ini" && b.join(dst).is_file() {
+                    continue;
+                }
+                backup(root, dst, &back)?;
+                fgfix::make_writable(&b.join(dst));
+                let data = &files.iter().find(|f| f.0 == src).unwrap().1;
+                fs::write(b.join(dst), data)?;
+                note(dst);
+                w.log(format!("      {dst}"));
+            }
+        } else {
+            w.log(format!("[1/5] OptiScaler {OPTI_VERSION} is already there."));
+        }
+        let ini = b.join("OptiScaler.ini");
+        let mut text = fgfix::read_text(&ini).unwrap_or_default();
+        for (s, k, v) in OPTI_INI {
+            text = ini_set(&text, s, k, v);
+        }
+        text = ini_set(&text, "XeFG", "InterpolationCount", &(mult.clamp(2, 5) - 1).to_string());
+        // A forced DLSS preset makes surfaces shimmer (FRAME-GENERATION.md, known issues).
+        if ini_get(&text, "DLSS", "RenderPresetOverride").is_some_and(|v| v == "true") {
+            text = ini_set(&text, "DLSS", "RenderPresetOverride", "auto");
+        }
+        fgfix::make_writable(&ini);
+        fs::write(&ini, text)?;
+        w.log(format!("      OptiScaler.ini: DLSS-G in, XeFG out, {mult}x"));
     }
-    let ini = b.join("OptiScaler.ini");
-    let mut text = fgfix::read_text(&ini).unwrap_or_default();
-    for (s, k, v) in OPTI_INI {
-        text = ini_set(&text, s, k, v);
-    }
-    text = ini_set(&text, "XeFG", "InterpolationCount", &(mult.clamp(2, 5) - 1).to_string());
-    // A forced DLSS preset makes surfaces shimmer (FRAME-GENERATION.md, known issues).
-    if ini_get(&text, "DLSS", "RenderPresetOverride").is_some_and(|v| v == "true") {
-        text = ini_set(&text, "DLSS", "RenderPresetOverride", "auto");
-    }
-    fgfix::make_writable(&ini);
-    fs::write(&ini, text)?;
-    w.log(format!("      OptiScaler.ini: DLSS-G in, XeFG out, {mult}x"));
 
     // 2. MFG Unlocker as winmm.dll.
     let (src, dst, hash) = MFG_DLL;
@@ -559,7 +557,7 @@ fn setup_2030(root: &Path, mult: u8, w: &Worker) -> R<()> {
     fs::create_dir_all(root.join(STATE))?;
     fs::write(manifest(root), installed.join("\r\n") + "\r\n")?;
 
-    // 3. Streamline, where OptiScaler answers.
+    // 3. Streamline: larp hands frame generation to it when MFG Unlocker is there.
     w.log("[3/5] NVIDIA Streamline ...");
     fgfix::ensure_streamline(root, w)?;
 
@@ -690,7 +688,13 @@ mod tests {
     fn rtx40_without_dlssg_is_not_ready() {
         let root = std::env::temp_dir().join(format!("vi-tools-test-{}", std::process::id()));
         fs::create_dir_all(root.join("bin").join("dlss")).unwrap();
-        let need = status(&root, Gen::Rtx40).needs.into_iter().find(|n| n.what.starts_with("DLSS-G")).unwrap();
+        fs::create_dir_all(root.join("data").join("7952987A")).unwrap();
+        fs::write(root.join("data").join("7952987A").join("settings.ini"), "[picture]\nframe_generation = 2x\n").unwrap();
+        let needs = status(&root, Gen::Rtx40).needs;
+        // Even at 2x the unlocker's DLL has to be in the folder, so that 3x works when it is picked in the game.
+        assert!(needs.iter().any(|n| n.what.starts_with("MFG Unlocker") && n.what.contains("winmm.dll") && !n.ok && n.detail == "missing"));
+        assert!(needs.iter().any(|n| n.what.starts_with("NVIDIA Streamline") && !n.ok));
+        let need = needs.into_iter().find(|n| n.what.starts_with("DLSS-G")).unwrap();
         let (tx, _rx) = std::sync::mpsc::channel();
         let res = setup(&root, Gen::Rtx40, 4, &Worker::new(tx, eframe::egui::Context::default()));
         let _ = fs::remove_dir_all(&root);
