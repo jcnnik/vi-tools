@@ -1,4 +1,4 @@
-//! Releases of larpcity/larp for this PC's graphics card, and installing the chosen UPDATE or FULL zip
+//! Releases of larpcity/larp (git.larpcity.xyz) for this PC's graphics card, and installing the chosen UPDATE or FULL zip
 //! in place. Saves, cache and settings are never touched, every replaced file is backed up, and
 //! scripts you changed yourself are merged with the new version.
 use std::collections::HashSet;
@@ -12,9 +12,10 @@ use zip::ZipArchive;
 
 use crate::task::{Throttle, Worker, R};
 
+/// LarpCity's own Gitea, its only official source since GitHub suspended the old account. Releases
+/// that show up on github.com/larpcity/larp now are not the team's, so GitHub is not asked at all.
+pub const HOST: &str = "git.larpcity.xyz";
 pub const REPO: &str = "larpcity/larp";
-/// Gitea mirror of REPO's releases, used when GitHub cannot be reached.
-pub const MIRROR: &str = "git.gtahub.st/gamingwithhomie69/larpcity";
 pub const UA: &str = concat!("vi-tools/", env!("CARGO_PKG_VERSION"));
 /// Where installed zips and backups are kept. The name predates VI Tools and stays for existing folders.
 pub const STATE: &str = ".larp-updater";
@@ -28,8 +29,6 @@ pub struct Release {
     pub draft: bool,
     pub published_at: Option<String>,
     pub body: Option<String>,
-    #[serde(default)]
-    pub html_url: String,
     pub assets: Vec<Asset>,
 }
 
@@ -147,50 +146,53 @@ pub fn agent() -> &'static ureq::Agent {
 }
 
 pub fn fetch_releases() -> R<Vec<Release>> {
-    // Debug builds only: releases from a file, to try the window without GitHub.
+    // Debug builds only: releases from a file, to try the window without the server.
     #[cfg(debug_assertions)]
     if let Some(p) = std::env::var_os("LARP_UPDATER_RELEASES") {
         return Ok(serde_json::from_slice(&fs::read(p)?)?);
     }
-    let github = format!("https://api.github.com/repos/{REPO}/releases?per_page=100");
     // Gitea serves at most 50 per page.
-    let (host, repo) = MIRROR.split_once('/').unwrap();
-    let mirror = format!("https://{host}/api/v1/repos/{repo}/releases?limit=50");
-    // GitHub answers 200 with [] when the releases are gone (tags only), so that falls back too.
-    let mut all = fetch_pages(&github, 100)
-        .and_then(|v| if v.is_empty() { Err("no releases".into()) } else { Ok(v) })
-        .or_else(|e| fetch_pages(&mirror, 50).map_err(|m| format!("GitHub: {e}; mirror {MIRROR}: {m}")))?;
+    let url = format!("https://{HOST}/api/v1/repos/{REPO}/releases?limit=50");
+    let mut all = Vec::new();
+    for page in 1.. {
+        let v: Vec<Release> = agent().get(&format!("{url}&page={page}")).set("User-Agent", UA).call()?.into_json()?;
+        let n = v.len();
+        all.extend(v);
+        if n < 50 {
+            break;
+        }
+    }
     all.sort_by(|a, b| b.published_at.cmp(&a.published_at));
     Ok(all)
 }
 
-fn fetch_pages(url: &str, per_page: usize) -> R<Vec<Release>> {
-    let mut all = Vec::new();
-    for page in 1.. {
-        let v: Vec<Release> = agent()
-            .get(&format!("{url}&page={page}"))
-            .set("User-Agent", UA)
-            .set("Accept", "application/vnd.github+json")
-            .call()?
-            .into_json()?;
-        let n = v.len();
-        all.extend(v);
-        if n < per_page {
-            break;
-        }
-    }
-    Ok(all)
+/// Only files on LarpCity's own server are downloaded, whatever URL the release list names.
+fn official(url: &str) -> bool {
+    url.starts_with(&format!("https://{HOST}/{REPO}/releases/download/"))
 }
 
-/// The asset's SHA-256: GitHub's digest, else its line in the release's SHA256SUMS.txt (the mirror
-/// has no digests).
+/// The asset's SHA-256: a digest in the release list if it has one (Gitea gives none), else its line in
+/// the release's SHA256SUMS.txt, else the checksum list in the release notes (v1.3.0 and older).
 fn asset_sha256(r: &Release, a: &Asset) -> Option<String> {
     if let Some(d) = a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")) {
         return Some(d.to_string());
     }
-    let sums = r.assets.iter().find(|s| s.name == "SHA256SUMS.txt")?;
-    let text = agent().get(&sums.browser_download_url).set("User-Agent", UA).call().ok()?.into_string().ok()?;
-    sum_for(&text, &a.name)
+    let from_file = r.assets.iter().find(|s| s.name == "SHA256SUMS.txt" && official(&s.browser_download_url)).and_then(|s| {
+        let text = agent().get(&s.browser_download_url).set("User-Agent", UA).call().ok()?.into_string().ok()?;
+        sum_for(&text, &a.name)
+    });
+    from_file.or_else(|| sum_in_notes(r.body.as_deref()?, &a.name))
+}
+
+/// The hash on the notes' line for `name`: "name  HASH" (v1.3.0) or a table row "| `name` | ... | `HASH` |" (older).
+fn sum_in_notes(body: &str, name: &str) -> Option<String> {
+    body.lines().find_map(|l| {
+        let mut words = l.split(|c: char| c.is_whitespace() || c == '|' || c == '`').filter(|w| !w.is_empty());
+        if words.next()? != name {
+            return None;
+        }
+        words.filter(|w| w.len() == 64 && w.chars().all(|c| c.is_ascii_hexdigit())).last().map(str::to_string)
+    })
 }
 
 fn sum_for(sums: &str, name: &str) -> Option<String> {
@@ -251,19 +253,12 @@ pub fn fetch(url: &str, dest: &Path, want: Option<&str>, size: u64, label: &str,
     Ok(())
 }
 
-/// Downloads from where the release list came from; a failed GitHub download is tried again from the
-/// mirror, checked against GitHub's digest.
+/// Downloads a release file from LarpCity's server, checked against the release's SHA256SUMS.txt.
 fn download(r: &Release, a: &Asset, dest: &Path, w: &Worker) -> R<()> {
-    let want = asset_sha256(r, a);
-    let res = fetch(&a.browser_download_url, dest, want.as_deref(), a.size, &a.name, w);
-    match res {
-        Err(e) if a.browser_download_url.starts_with("https://github.com/") => {
-            w.warn(format!("{}: GitHub download failed ({e}), trying the mirror {MIRROR}.", a.name));
-            let url = format!("https://{MIRROR}/releases/download/{}/{}", r.tag_name, a.name);
-            fetch(&url, dest, want.as_deref(), a.size, &a.name, w)
-        }
-        res => res,
+    if !official(&a.browser_download_url) {
+        return Err(format!("{} is not on {HOST}: not downloaded", a.browser_download_url).into());
     }
+    fetch(&a.browser_download_url, dest, asset_sha256(r, a).as_deref(), a.size, &a.name, w)
 }
 
 /// The zip of the installed version, opened on first use: tells which files the player changed.
@@ -790,6 +785,44 @@ mod tests {
         let s = "BC00  larp-v1.3.1-windows-FULL.zip\r\n592E  larp-v1.3.1-windows-UPDATE.zip\n3791  larp.exe (inside both zips)\n";
         assert_eq!(sum_for(s, "larp-v1.3.1-windows-UPDATE.zip").as_deref(), Some("592E"));
         assert_eq!(sum_for(s, "larp.exe"), None);
+        let notes = "### Checksums (SHA-256)\nlarp-v1.3.0-windows-FULL.zip                 4B8E5AA91FEB90FF199679624EFEF402DC9864D11773533FC7D075D734873BE7\nbin\\larp.exe (NVIDIA)                        486050EC3B81A4688138F298DB549116249FFE67E558EEB55B51638903C4115C\n";
+        assert_eq!(sum_in_notes(notes, "larp-v1.3.0-windows-FULL.zip").as_deref(), Some("4B8E5AA91FEB90FF199679624EFEF402DC9864D11773533FC7D075D734873BE7"));
+        assert_eq!(sum_in_notes(notes, "larp-v1.3.0-windows-UPDATE.zip"), None);
+        let table = "| `larp-v1.1.12-windows-nvidia-FULL.zip` | Windows NVIDIA (First Install) | 133.1 MB | `26EAB6AF6213767B671CA43051541E0BAD38EE9A826B1352A8AA4A9D1E2B02BD` |\n";
+        assert_eq!(sum_in_notes(table, "larp-v1.1.12-windows-nvidia-FULL.zip").as_deref(), Some("26EAB6AF6213767B671CA43051541E0BAD38EE9A826B1352A8AA4A9D1E2B02BD"));
+    }
+
+    #[test]
+    fn downloads_only_from_larpcity() {
+        assert!(official("https://git.larpcity.xyz/larpcity/larp/releases/download/v1.3.0/larp-v1.3.0-windows-FULL.zip"));
+        assert!(!official("https://github.com/larpcity/larp/releases/download/v1.3.0/larp-v1.3.0-windows-FULL.zip"));
+        assert!(!official("https://git.gtahub.st/gamingwithhomie69/larpcity/releases/download/v1.3.0/x.zip"));
+        assert!(!official("https://git.larpcity.xyz.evil.example/larpcity/larp/releases/download/v1.3.0/x.zip"));
+        assert!(!official("http://git.larpcity.xyz/larpcity/larp/releases/download/v1.3.0/x.zip"));
+    }
+
+    /// Live: the release list and one UPDATE zip from git.larpcity.xyz, checked against SHA256SUMS.txt.
+    #[test]
+    #[ignore]
+    fn live_larpcity() {
+        let all = fetch_releases().unwrap();
+        let r = all.iter().find(|r| r.tag_name == "v1.3.0").expect("v1.3.0 listed");
+        println!("{} releases, newest {}", all.len(), all[0].tag_name);
+        for r in &all {
+            for a in r.assets.iter().filter(|a| asset_kind(&a.name).is_some()) {
+                if asset_sha256(r, a).is_none() {
+                    println!("no checksum: {} {}", r.tag_name, a.name);
+                }
+            }
+        }
+        let a = asset(r, Gpu::Nvidia, false).expect("NVIDIA UPDATE zip");
+        let want = asset_sha256(r, a).expect("SHA256SUMS.txt line");
+        let dest = std::env::temp_dir().join(&a.name);
+        let _ = fs::remove_file(&dest);
+        download(r, a, &dest, &Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default())).unwrap();
+        assert_eq!(sha256_file(&dest).unwrap(), want.to_lowercase());
+        println!("{} {} bytes, sha256 {want}", a.name, fs::metadata(&dest).unwrap().len());
+        let _ = fs::remove_file(&dest);
     }
 
     #[test]
@@ -864,8 +897,8 @@ mod tests {
                 z.write_all(t.as_bytes()).unwrap();
             }
             z.finish().unwrap();
-            let asset = Asset { name, size: fs::metadata(&p).unwrap().len(), browser_download_url: "http://invalid/".into(), digest: Some(format!("sha256:{}", sha256_file(&p).unwrap())) };
-            (Release { tag_name: tag.into(), name: None, prerelease: false, draft: false, published_at: Some(date.into()), body: None, html_url: String::new(), assets: vec![asset] }, p)
+            let asset = Asset { name, size: fs::metadata(&p).unwrap().len(), browser_download_url: format!("https://{HOST}/{REPO}/releases/download/{tag}/x"), digest: Some(format!("sha256:{}", sha256_file(&p).unwrap())) };
+            (Release { tag_name: tag.into(), name: None, prerelease: false, draft: false, published_at: Some(date.into()), body: None, assets: vec![asset] }, p)
         };
         let (r131, z131) = mk("v1.3.1", "2026-12-01", files_131);
         let (r130, z130) = mk("v1.3.0", "2026-11-01", files_130);
