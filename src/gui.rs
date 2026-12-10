@@ -1619,6 +1619,7 @@ impl App {
                 SelfCheck::Failed(e) => (WARNING, format!("Update check failed: {e}")),
             };
             ui.label(RichText::new(line).color(tone));
+            ui.label(RichText::new("Made with \u{2764} by Verix").color(MUTED));
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 let checking = matches!(self.self_check, SelfCheck::Checking);
