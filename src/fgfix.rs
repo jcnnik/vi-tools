@@ -581,8 +581,8 @@ pub fn make_writable(p: &Path) {
     }
 }
 
-/// Streamline's DLLs and nvngx_dlssg.dll in bin\streamline, downloaded and copied as needed.
-pub fn ensure_streamline(root: &Path, w: &Worker) -> R<()> {
+/// What ensure_streamline needs before it starts: a complete Larp folder and a signed bin\dlss\nvngx_dlssg.dll.
+pub fn check_streamline_source(root: &Path) -> R<()> {
     if !root.join("bin").join("larp.exe").is_file() || !launch_ps1(root).is_file() {
         return Err("not a complete Larp folder (bin\\larp.exe or bin\\launch.ps1 is missing)".into());
     }
@@ -590,6 +590,13 @@ pub fn ensure_streamline(root: &Path, w: &Worker) -> R<()> {
     if !dlssg.is_file() || !signed(&dlssg) {
         return Err(format!("{} is missing or not signed: install the FULL package first", dlssg.display()).into());
     }
+    Ok(())
+}
+
+/// Streamline's DLLs and nvngx_dlssg.dll in bin\streamline, downloaded and copied as needed.
+pub fn ensure_streamline(root: &Path, w: &Worker) -> R<()> {
+    check_streamline_source(root)?;
+    let dlssg = root.join("bin").join("dlss").join(DLSSG);
     let d = dir(root);
     fs::create_dir_all(&d)?;
 

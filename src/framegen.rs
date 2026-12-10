@@ -437,6 +437,9 @@ pub fn setup(root: &Path, gen: Gen, mult: u8, w: &Worker) -> R<String> {
 }
 
 fn setup_2030(root: &Path, mult: u8, w: &Worker) -> R<()> {
+    // Checked first: failing at Streamline after step 2 left OptiScaler and the unlocker in bin\ with
+    // nothing for them to answer, and larp's switches unset.
+    fgfix::check_streamline_source(root)?;
     let b = bin(root);
     let back = backup_dir(root, "framegen");
     let mut installed = read_manifest(root);
@@ -636,5 +639,19 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         assert!(!need.ok && need.detail.contains("missing"));
         assert!(res.is_err_and(|e| e.to_string().contains("missing")));
+    }
+
+    #[test]
+    fn rtx2030_without_dlssg_writes_nothing() {
+        let root = std::env::temp_dir().join(format!("vi-tools-test-2030-{}", std::process::id()));
+        fs::create_dir_all(root.join("bin").join("dlss")).unwrap();
+        fs::write(root.join("bin").join("larp.exe"), "").unwrap();
+        fs::write(root.join("bin").join("launch.ps1"), "").unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let res = setup(&root, Gen::Rtx2030, 2, &Worker::new(tx, eframe::egui::Context::default()));
+        let files = fs::read_dir(root.join("bin")).unwrap().count();
+        let _ = fs::remove_dir_all(&root);
+        assert!(res.is_err_and(|e| e.to_string().contains("nvngx_dlssg.dll")));
+        assert_eq!(files, 3, "only larp.exe, launch.ps1 and dlss\\ in bin");
     }
 }
