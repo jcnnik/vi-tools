@@ -156,9 +156,10 @@ pub fn fetch_releases() -> R<Vec<Release>> {
     // Gitea serves at most 50 per page.
     let (host, repo) = MIRROR.split_once('/').unwrap();
     let mirror = format!("https://{host}/api/v1/repos/{repo}/releases?limit=50");
-    let mut all = fetch_pages(&github, 100).or_else(|e| {
-        fetch_pages(&mirror, 50).map_err(|m| format!("GitHub: {e}; mirror {MIRROR}: {m}"))
-    })?;
+    // GitHub answers 200 with [] when the releases are gone (tags only), so that falls back too.
+    let mut all = fetch_pages(&github, 100)
+        .and_then(|v| if v.is_empty() { Err("no releases".into()) } else { Ok(v) })
+        .or_else(|e| fetch_pages(&mirror, 50).map_err(|m| format!("GitHub: {e}; mirror {MIRROR}: {m}")))?;
     all.sort_by(|a, b| b.published_at.cmp(&a.published_at));
     Ok(all)
 }

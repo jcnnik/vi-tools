@@ -10,7 +10,7 @@ It is a single Windows executable with nothing else to install. VI Tools is not 
 
 ## Features
 
-- **Releases.** Lists the LarpCity releases for your card (NVIDIA, AMD, Intel Arc), shows which one is installed and installs the update or full package. Saves, cache, settings and `user.ps1` are never touched. Every replaced file goes to `.larp-updater\backup`, and scripts you edited are merged with the new version. Downloads are checked against the SHA-256 GitHub publishes. When GitHub cannot be reached, the list and the downloads come from the mirror at [git.gtahub.st/gamingwithhomie69/larpcity](https://git.gtahub.st/gamingwithhomie69/larpcity), checked against the release's `SHA256SUMS.txt` where it has one.
+- **Releases.** Lists the LarpCity releases for your card (NVIDIA, AMD, Intel Arc), shows which one is installed and installs the update or full package. Saves, cache, settings and `user.ps1` are never touched. Every replaced file goes to `.larp-updater\backup`, and scripts you edited are merged with the new version. Downloads are checked against the SHA-256 GitHub publishes. When GitHub cannot be reached or lists no releases, the list and the downloads come from the mirror at [git.gtahub.st/gamingwithhomie69/larpcity](https://git.gtahub.st/gamingwithhomie69/larpcity), checked against the release's `SHA256SUMS.txt` where it has one.
 - **NVIDIA profile.** Reads and sets the driver's shader heap for `larp.exe` (setting `0x001ABC0F`, 1024 or 2048 MiB), which prevents the `0x887A0005` crash. It works the same way as `larp.exe nv-profile`, in the profile `Larp (shader heap)`. G-SYNC for `larp.exe` can be turned off and back on. Writing needs administrator rights, and Windows asks once per change.
 - **Frame generation for your card.** Detects the card and sets up what LarpCity's `FRAME-GENERATION.md` describes for it:
   - RTX 50: DLSS frame generation 2x to 6x as it is.
@@ -22,7 +22,7 @@ It is a single Windows executable with nothing else to install. VI Tools is not 
 - **Old and new layout.** From LarpCity v1.3.1 on, your own launch lines belong in `Larp\user.ps1`. When you update from an older version, VI Tools moves your own `LARP_*` lines from `bin\launch.ps1` into `user.ps1`.
 - **Checks itself.** Everything is read again at start, after each action and when you come back to the window.
 - **Rollback.** "Roll back to vX" in the sidebar takes the last install back: the files it replaced come back from the backup and the files it added are removed. The version you leave is kept in `.larp-updater\backup`. Installing an older release always takes its full package, removes files that newer versions added and, when that version's `launch.ps1` does not read `user.ps1` yet, copies your `LARP_*` lines from `user.ps1` back into `launch.ps1`.
-- **Updates itself.** On start, VI Tools asks the GitHub API for its own latest release and offers to install it, with the changelog. The download is verified against GitHub's SHA-256 before it replaces the running program. The version it replaced stays as `vi-tools.old`: click the version pill and "Roll back to 0.x" to go back to it.
+- **Updates itself.** On start, VI Tools asks the GitHub API for its own latest release and offers to install it, with the changelog. The download is verified against GitHub's SHA-256 before it replaces the running program. Click the version pill to check for updates by hand.
 
 ## Usage
 

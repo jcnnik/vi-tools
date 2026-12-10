@@ -296,7 +296,6 @@ enum Action {
     SelfUpdateNow,
     SelfLater,
     About(bool),
-    SelfRollBack,
     AskRollBack(bool),
     RollBack,
 }
@@ -330,9 +329,8 @@ struct App {
     /// The last install, which "Roll back" takes back.
     rollback: Option<install::Rollback>,
     confirm_rollback: bool,
-    /// The About dialog of the version pill, and the VI Tools version vi-tools.old holds.
+    /// The About dialog of the version pill.
     about: bool,
-    previous: Option<String>,
     question: Option<Question>,
     busy: Option<String>,
     progress: Option<(String, u64, u64)>,
@@ -408,8 +406,8 @@ impl App {
             rollback: None,
             confirm_rollback: false,
             about: false,
-            previous: update::previous(),
         };
+        update::remove_old_version();
         // OptiScaler's dxgi.dll and MFG Unlocker's winmm.dll are proxies of system DLLs: next to this
         // exe Windows would load them into VI Tools too (it imports dxgi.dll itself).
         if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) {
@@ -509,8 +507,6 @@ impl App {
                 Event::Ask(q) => self.question = Some(q),
                 Event::SelfChecked { manual, result } => {
                     self.self_check = match result {
-                        // The version the player rolled back from shows in the pill only.
-                        Ok(Some(r)) if !manual && update::skipped().as_deref() == Some(r.version.as_str()) => SelfCheck::Available(r.version),
                         Ok(Some(r)) => {
                             let v = r.version.clone();
                             self.self_update = Some((Arc::new(r), SelfState::Offered));
@@ -803,14 +799,6 @@ impl App {
             Action::SelfUpdateNow => self.start_self_update(),
             Action::SelfLater => self.self_update = None,
             Action::About(open) => self.about = open,
-            Action::SelfRollBack => match update::roll_back().and_then(|exe| std::process::Command::new(&exe).spawn().map_err(|e| format!("rolled back, but the restart failed ({e}). Start VI Tools again."))) {
-                Ok(_) => std::process::exit(0),
-                Err(e) => {
-                    self.log(Level::Error, format!("VI Tools rollback: {e}"));
-                    self.log_open = true;
-                    self.about = false;
-                }
-            },
             Action::AskRollBack(open) => self.confirm_rollback = open,
             Action::RollBack => {
                 self.confirm_rollback = false;
@@ -1614,7 +1602,7 @@ impl App {
         }
     }
 
-    /// What the version pill opens: the version, the update check and the way back.
+    /// What the version pill opens: the version and the update check.
     fn about_dialog(&self, ctx: &egui::Context, act: &mut Vec<Action>) {
         if !self.about || self.self_update.is_some() {
             return;
@@ -1632,7 +1620,6 @@ impl App {
             };
             ui.label(RichText::new(line).color(tone));
             ui.add_space(14.0);
-            let busy = self.busy.is_some();
             ui.horizontal(|ui| {
                 let checking = matches!(self.self_check, SelfCheck::Checking);
                 let label = match &self.self_check {
@@ -1641,12 +1628,6 @@ impl App {
                 };
                 if ui.add_enabled(!checking, primary(label)).clicked() {
                     act.push(Action::CheckSelf);
-                }
-                if let Some(p) = &self.previous {
-                    let r = ui.add_enabled(!busy, secondary(format!("Roll back to {p}"))).on_hover_text("Goes back to the version the last update replaced and restarts. Updating again brings this one back.");
-                    if r.clicked() {
-                        act.push(Action::SelfRollBack);
-                    }
                 }
             });
             ui.add_space(10.0);
