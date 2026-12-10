@@ -308,6 +308,40 @@ fn dll_state(p: &Path, hash: &str) -> (bool, String) {
     }
 }
 
+/// Streamline's DLLs and its nvngx_dlssg.dll copy in bin\streamline, file by file.
+fn streamline_need(root: &Path) -> Need {
+    let st = fgfix::status(root);
+    let bad: Vec<&str> = st.files.iter().filter(|f| !f.1.good()).map(|f| f.0).collect();
+    Need {
+        what: format!("NVIDIA Streamline {} (bin\\streamline)", fgfix::SDK_VERSION),
+        ok: bad.is_empty(),
+        detail: if bad.is_empty() { "installed".into() } else { format!("missing or outdated: {}", bad.join(", ")) },
+    }
+}
+
+/// What larp said about the MFG Unlocker at its last start (logs\play.log): the proof it runs, beyond
+/// files and switches. None before a start with it.
+fn last_start(root: &Path) -> Option<Need> {
+    mfg_verdict(&String::from_utf8_lossy(&fs::read(root.join("logs").join("play.log")).ok()?))
+}
+
+fn mfg_verdict(log: &str) -> Option<Need> {
+    // A failure anywhere wins: larp may say "active" before it checks DLSS-G's multi-frame gate.
+    const BAD: [&str; 7] = ["held at", "holding", "rejected", "not loaded", "failed to load", "did not load", "not found"];
+    const GOOD: [&str; 3] = ["patched", "loaded", "active"];
+    let lines: Vec<&str> = log.lines().filter(|l| l.contains("MFG Unlocker")).collect();
+    let pick = |words: &[&str]| lines.iter().find(|l| words.iter().any(|w| l.contains(w))).copied();
+    let (ok, line) = match (pick(&BAD), pick(&GOOD)) {
+        (Some(l), _) => (false, l),
+        (None, Some(l)) => (true, l),
+        (None, None) => return None,
+    };
+    // From "MFG Unlocker" (or "Built-in MFG Unlocker") to the log's colour codes or key=value fields.
+    let at = line.find("Built-in MFG Unlocker").or_else(|| line.find("MFG Unlocker")).unwrap();
+    let msg: String = line[at..].split('\u{1b}').next().unwrap_or_default().chars().take(140).collect();
+    Some(Need { what: "MFG Unlocker at the last game start (play.log)".into(), ok, detail: msg.trim().to_string() })
+}
+
 pub fn status(root: &Path, gen: Gen) -> MfgStatus {
     let (scripts, _) = fgfix::scripts(root);
     let unlocker = scripts.effective("larp_mfg_unlocker", fgfix::menu_value(root, "mfg_unlocker")).map(|(v, _)| v);
@@ -337,6 +371,13 @@ pub fn status(root: &Path, gen: Gen) -> MfgStatus {
             let ok = on(&unlocker) || !above_2x;
             let detail = if on(&unlocker) { "on" } else if above_2x { "off" } else { "not needed for 2x" };
             needs.push(Need { what: "Built-in MFG Unlocker (for 3x to 6x)".into(), ok, detail: detail.into() });
+            // With the Streamline backend larp loads DLSS-G from bin\streamline, not bin\dlss.
+            if backend.as_deref().is_some_and(|b| b == "streamline" || b == "sl") {
+                needs.push(streamline_need(root));
+            }
+            if on(&unlocker) || above_2x {
+                needs.extend(last_start(root));
+            }
         }
         Gen::Rtx2030 => {
             for (_, dst, hash) in OPTI_FILES.iter().filter(|f| f.0 != "OptiScaler.ini") {
@@ -354,17 +395,11 @@ pub fn status(root: &Path, gen: Gen) -> MfgStatus {
             let (ok, detail) = dll_state(&bin(root).join(MFG_DLL.1), MFG_DLL.2);
             let alt = ["mfg\\winmm.dll", "mfg\\MFGUnlocker.dll"].iter().any(|p| bin(root).join(p).is_file());
             needs.push(Need { what: format!("MFG Unlocker {MFG_VERSION} (winmm.dll)"), ok: ok || alt, detail: if alt && !ok { "present in bin\\mfg".into() } else { detail } });
-            let st = fgfix::status(root);
-            let sl_ok = st.files.iter().all(|f| f.1.good());
-            let missing = st.files.iter().filter(|f| !f.1.good()).count();
-            needs.push(Need {
-                what: format!("NVIDIA Streamline {} (bin\\streamline)", fgfix::SDK_VERSION),
-                ok: sl_ok,
-                detail: if sl_ok { "installed".into() } else { format!("{missing} of {} files missing", st.files.len()) },
-            });
+            needs.push(streamline_need(root));
             needs.push(Need { what: "LARP_MFG_UNLOCKER = 1".into(), ok: on(&unlocker), detail: unlocker.clone().unwrap_or("not set".into()) });
             let sl = backend.as_deref().is_some_and(|b| b == "streamline" || b == "sl");
             needs.push(Need { what: "LARP_FG_BACKEND = streamline".into(), ok: sl, detail: backend.clone().unwrap_or("not set".into()) });
+            needs.extend(last_start(root));
         }
         _ => {}
     }
@@ -428,6 +463,12 @@ pub fn setup(root: &Path, gen: Gen, mult: u8, w: &Worker) -> R<String> {
             if mult > 2 {
                 fgfix::set_var(root, "LARP_MFG_UNLOCKER", Some("1"))?;
                 w.log("Built-in MFG Unlocker on (LARP_MFG_UNLOCKER = 1).");
+            }
+            // With the Streamline backend larp loads DLSS-G from bin\streamline, so that has to be complete too.
+            let backend = fgfix::scripts(root).0.effective("larp_fg_backend", fgfix::menu_value(root, "fg_backend"));
+            if backend.is_some_and(|(b, _)| b == "streamline" || b == "sl") {
+                w.log("Streamline backend is on: checking bin\\streamline ...");
+                fgfix::ensure_streamline(root, w)?;
             }
         }
         _ => {}
@@ -627,6 +668,22 @@ mod tests {
         assert!(s.contains("frame_generation = 2x") && s.ends_with("x = 1\n"));
         let s = ini_set("[picture]\nupscaler = default\n", "picture", "reflex", "on");
         assert!(s.ends_with("upscaler = default\nreflex = on\n"));
+    }
+
+    #[test]
+    fn reads_larps_verdict_from_play_log() {
+        let line = |m: &str| format!("\u{1b}[2m2026-12-10T10:00:00Z\u{1b}[0m \u{1b}[32m INFO\u{1b}[0m \u{1b}[2mlarp_gpu::mods\u{1b}[0m\u{1b}[2m:\u{1b}[0m {m}\n");
+        let ok = line("Built-in MFG Unlocker active (Ada).") + &line("MFG Unlocker: Ada ngx_mfg_gate patched");
+        let v = mfg_verdict(&ok).unwrap();
+        assert!(v.ok && v.detail == "Built-in MFG Unlocker active (Ada).", "{}", v.detail);
+        let held = line("Built-in MFG Unlocker active (Ada).") + &line("MFG Unlocker: nvngx_dlssg lacks multi-frame gate; holding Ada at 2x");
+        let v = mfg_verdict(&held).unwrap();
+        assert!(!v.ok && v.detail.ends_with("holding Ada at 2x"), "{}", v.detail);
+        let gone = line("MFG Unlocker: its winmm.dll was not found (looked for: bin\\winmm.dll)");
+        assert!(!mfg_verdict(&gone).unwrap().ok);
+        let warn_only = line("MFG Unlocker (external): on RTX 20/30 the unlocker's NGX detours often make larp's DLSS upscaler fail with 0xBAD00004");
+        assert!(mfg_verdict(&warn_only).is_none());
+        assert!(mfg_verdict(&line("frame generation by DLSS available")).is_none());
     }
 
     #[test]
