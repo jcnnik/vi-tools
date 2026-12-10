@@ -553,6 +553,20 @@ fn setup_unlocker(root: &Path, mult: u8, opti: bool, w: &Worker) -> R<()> {
         note(dst);
         w.log(format!("      {dst}"));
     }
+    // MFG Unlocker opens its menu by itself at the first start until this key says it was shown
+    // (overlay_platform.cpp). larp's F10 sets the multiplier, so the menu is not needed; Backspace opens it.
+    let ui = b.join("RTX40MFG-UI.ini");
+    match if ui.is_file() { fgfix::read_text(&ui) } else { Some(String::new()) } {
+        // Not UTF-8 (Windows may write ini files as UTF-16): left alone, rewriting it would lose its settings.
+        None => w.warn("      RTX40MFG-UI.ini could not be read: the menu may open once by itself (Backspace closes it)."),
+        Some(text) => {
+            if let Some(new) = menu_shown(&text) {
+                fgfix::make_writable(&ui);
+                fs::write(&ui, new)?;
+                w.log("      RTX40MFG-UI.ini: the menu no longer opens by itself (Backspace opens it)");
+            }
+        }
+    }
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(root.join(STATE))?;
     fs::write(manifest(root), installed.join("\r\n") + "\r\n")?;
@@ -569,6 +583,14 @@ fn setup_unlocker(root: &Path, mult: u8, opti: bool, w: &Worker) -> R<()> {
         w.log(format!("      Replaced files backed up to {}", back.display()));
     }
     Ok(())
+}
+
+/// RTX40MFG-UI.ini with [Overlay] FirstLaunchMenuShown=1 and its other settings kept; None when it already says so.
+fn menu_shown(old: &str) -> Option<String> {
+    if ini_get(old, "Overlay", "FirstLaunchMenuShown").as_deref() == Some("1") {
+        return None;
+    }
+    Some(if old.trim().is_empty() { "[Overlay]\r\nFirstLaunchMenuShown=1\r\n".into() } else { ini_set(old, "Overlay", "FirstLaunchMenuShown", "1") })
 }
 
 /// The F10 values of the route, in larp's settings.ini; nothing if larp has not started yet.
@@ -666,6 +688,17 @@ mod tests {
         assert!(s.contains("frame_generation = 2x") && s.ends_with("x = 1\n"));
         let s = ini_set("[picture]\nupscaler = default\n", "picture", "reflex", "on");
         assert!(s.ends_with("upscaler = default\nreflex = on\n"));
+    }
+
+    #[test]
+    fn marks_mfg_menu_as_shown() {
+        assert_eq!(menu_shown("").as_deref(), Some("[Overlay]\r\nFirstLaunchMenuShown=1\r\n"));
+        let mine = "[Overlay]\r\nToggleKey=119\r\nLanguage=de\r\n\r\n[Compatibility]\r\nRtx30FlipMetering=1\r\n";
+        let t = menu_shown(mine).unwrap();
+        assert!(t.contains("ToggleKey=119\r\nLanguage=de\r\nFirstLaunchMenuShown=1\r\n") && t.ends_with("[Compatibility]\r\nRtx30FlipMetering=1\r\n"), "{t}");
+        assert_eq!(menu_shown(&t), None);
+        let off = menu_shown("[Overlay]\r\nFirstLaunchMenuShown=0\r\n").unwrap();
+        assert_eq!(off, "[Overlay]\r\nFirstLaunchMenuShown=1\r\n");
     }
 
     #[test]
