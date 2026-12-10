@@ -14,7 +14,7 @@ It is a single Windows executable with nothing else to install. VI Tools is not 
 - **NVIDIA profile.** Reads and sets the driver's shader heap for `larp.exe` (setting `0x001ABC0F`, 1024 or 2048 MiB), which prevents the `0x887A0005` crash. It works the same way as `larp.exe nv-profile`, in the profile `Larp (shader heap)`. G-SYNC for `larp.exe` can be turned off and back on. Writing needs administrator rights, and Windows asks once per change.
 - **Frame generation for your card.** Detects the card and sets up what LarpCity's `FRAME-GENERATION.md` describes for it:
   - RTX 50: DLSS frame generation 2x to 6x as it is.
-  - RTX 40: larp's built-in MFG Unlocker (`LARP_MFG_UNLOCKER=1`) for 3x to 6x, after checking that `bin\dlss` has DLSS-G 310.1 or newer.
+  - RTX 40: larp's built-in MFG Unlocker (`LARP_MFG_UNLOCKER=1`) for 3x to 6x, after checking that `bin\dlss` has DLSS-G 310.7 or newer. No extra DLL is downloaded for RTX 40.
   - RTX 20/30: downloads [OptiScaler](https://github.com/optiscaler/OptiScaler) 0.9.5, [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) 1.7.3 and NVIDIA Streamline 2.14.16 from their GitHub releases, each checked against a pinned SHA-256, installs only the files larp needs (OptiScaler as `dxgi.dll`, MFG Unlocker as `winmm.dll`), sets OptiScaler.ini to DLSS-G in and XeFG out, and sets `LARP_MFG_UNLOCKER` and `LARP_FG_BACKEND`. Replaced files are backed up, and Remove takes it all away again.
   - GTX, AMD and Intel: larp's MVFG or FSR frame generation.
   - In every case the F10 values (upscaler, frame generator, multiplier, Reflex) are written to larp's `settings.ini`, so the game starts set up.

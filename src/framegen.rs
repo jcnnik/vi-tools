@@ -2,7 +2,7 @@
 //!
 //! - RTX 50: DLSS frame generation 2x to 6x as it is.
 //! - RTX 40: DLSS 2x as it is; 3x to 6x with larp's built-in MFG Unlocker (`LARP_MFG_UNLOCKER=1`),
-//!   which needs DLSS-G 310.1 or newer in bin\dlss.
+//!   which needs DLSS-G 310.7 or newer in bin\dlss.
 //! - RTX 20/30: DLSS-G does not start there. OptiScaler answers in its place with Intel's XeSS
 //!   frame generation, MFG Unlocker raises that past 2x, and larp hands frame generation to
 //!   Streamline (`LARP_MFG_UNLOCKER=1`, `LARP_FG_BACKEND=streamline`). LarpCity ships none of these
@@ -38,8 +38,9 @@ const MFG_URL: &str = "https://github.com/dashdogy/MFG-Unlocker/releases/downloa
 const MFG_SHA256: &str = "004a22747fd00aa0ea906b5d9a6f2f7ef35578631b7f3849da73cba811cd1222";
 const MFG_SIZE: u64 = 5_365_303;
 const MFG_DLL: (&str, &str, &str) = ("MFGUnlocker.dll", "winmm.dll", "ae31d1d40ad47c017e7a61c94b40ee828475ebc544bf4a84711c70b7fa46db7c");
-/// DLSS-G that larp's built-in unlocker needs on RTX 40.
-const DLSSG_MIN: [u16; 2] = [310, 1];
+/// DLSS-G that larp's built-in unlocker needs on RTX 40: older ones lack the multi-frame gate and
+/// larp holds them at 2x ("update DLSS-G to 310.7+" in larp.exe).
+const DLSSG_MIN: [u16; 2] = [310, 7];
 const MANIFEST: &str = "framegen.txt";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -319,12 +320,18 @@ pub fn status(root: &Path, gen: Gen) -> MfgStatus {
 
     match gen {
         Gen::Rtx40 => {
-            let ver = file_version(&bin(root).join("dlss").join(fgfix::DLSSG));
-            let ok = ver.is_none_or(|v| [v[0], v[1]] >= DLSSG_MIN);
+            let dll = bin(root).join("dlss").join(fgfix::DLSSG);
+            let ver = file_version(&dll);
+            // Without the file larp has no DLSS frame generation; an unreadable version gets the benefit of the doubt.
+            let ok = dll.is_file() && ver.is_none_or(|v| [v[0], v[1]] >= DLSSG_MIN);
             needs.push(Need {
-                what: "DLSS-G 310.1 or newer".into(),
+                what: "DLSS-G 310.7 or newer".into(),
                 ok,
-                detail: ver.map_or("bin\\dlss\\nvngx_dlssg.dll".into(), |v| format!("{}.{}.{}", v[0], v[1], v[2])),
+                detail: match ver {
+                    Some(v) => format!("{}.{}.{}", v[0], v[1], v[2]),
+                    None if dll.is_file() => "bin\\dlss\\nvngx_dlssg.dll".into(),
+                    None => "bin\\dlss\\nvngx_dlssg.dll missing: install the full package".into(),
+                },
             });
             let above_2x = multiplier.as_deref().and_then(|m| m.trim_end_matches('x').parse::<u8>().ok()).is_some_and(|m| m > 2);
             let ok = on(&unlocker) || !above_2x;
@@ -411,9 +418,12 @@ pub fn setup(root: &Path, gen: Gen, mult: u8, w: &Worker) -> R<String> {
     match gen {
         Gen::Rtx2030 => setup_2030(root, mult, w)?,
         Gen::Rtx40 => {
-            let ver = file_version(&bin(root).join("dlss").join(fgfix::DLSSG));
-            if ver.is_some_and(|v| [v[0], v[1]] < DLSSG_MIN) {
-                return Err("bin\\dlss\\nvngx_dlssg.dll is older than 310.1: install the latest full package first".into());
+            let dll = bin(root).join("dlss").join(fgfix::DLSSG);
+            if !dll.is_file() {
+                return Err("bin\\dlss\\nvngx_dlssg.dll is missing: install the latest full package first".into());
+            }
+            if file_version(&dll).is_some_and(|v| [v[0], v[1]] < DLSSG_MIN) {
+                return Err("bin\\dlss\\nvngx_dlssg.dll is older than 310.7: install the latest full package first".into());
             }
             if mult > 2 {
                 fgfix::set_var(root, "LARP_MFG_UNLOCKER", Some("1"))?;
@@ -614,5 +624,17 @@ mod tests {
         assert!(s.contains("frame_generation = 2x") && s.ends_with("x = 1\n"));
         let s = ini_set("[picture]\nupscaler = default\n", "picture", "reflex", "on");
         assert!(s.ends_with("upscaler = default\nreflex = on\n"));
+    }
+
+    #[test]
+    fn rtx40_without_dlssg_is_not_ready() {
+        let root = std::env::temp_dir().join(format!("vi-tools-test-{}", std::process::id()));
+        fs::create_dir_all(root.join("bin").join("dlss")).unwrap();
+        let need = status(&root, Gen::Rtx40).needs.into_iter().find(|n| n.what.starts_with("DLSS-G")).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let res = setup(&root, Gen::Rtx40, 4, &Worker::new(tx, eframe::egui::Context::default()));
+        let _ = fs::remove_dir_all(&root);
+        assert!(!need.ok && need.detail.contains("missing"));
+        assert!(res.is_err_and(|e| e.to_string().contains("missing")));
     }
 }
