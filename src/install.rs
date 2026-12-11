@@ -750,9 +750,41 @@ fn shortcut_args(root: &Path) -> String {
     format!("/c powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\" || pause", root.join("bin").join("launch.ps1").display())
 }
 
+/// An .ico of the game's own logos (xbs_logo_*.png in the game folder) with PNG entries; the
+/// logos of 256 px and more are left out, an ico entry holds at most 256. None without any.
+fn game_icon(game: &Path) -> Option<Vec<u8>> {
+    let mut pngs: Vec<(u32, Vec<u8>)> = fs::read_dir(game)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().to_ascii_lowercase().starts_with("xbs_logo_"))
+        .filter_map(|e| fs::read(e.path()).ok())
+        .filter(|b| b.len() > 24 && b.starts_with(b"\x89PNG\r\n\x1a\n"))
+        .map(|b| (u32::from_be_bytes([b[16], b[17], b[18], b[19]]), b))
+        .filter(|(w, _)| *w < 256)
+        .collect();
+    if pngs.is_empty() {
+        return None;
+    }
+    pngs.sort_by_key(|p| p.0);
+    let n = pngs.len() as u16;
+    let mut out = vec![0, 0, 1, 0];
+    out.extend(n.to_le_bytes());
+    let mut offset = 6 + 16 * n as u32;
+    for (w, b) in &pngs {
+        out.extend([*w as u8, *w as u8, 0, 0, 1, 0, 32, 0]);
+        out.extend((b.len() as u32).to_le_bytes());
+        out.extend(offset.to_le_bytes());
+        offset += b.len() as u32;
+    }
+    for (_, b) in pngs {
+        out.extend(b);
+    }
+    Some(out)
+}
+
 /// Puts "GTA VI.lnk" on the desktop and in the Start menu's Programs. Its icon is gta6.ico from the
-/// Larp folder if the player put one there (larp ships none and its exe has no icon), else the icon
-/// of VI Tools.
+/// Larp folder (larp ships none and its exe has no icon). Without one, it is made from the game's
+/// logos; without those, the icon of VI Tools.
 #[cfg(windows)]
 pub fn shortcuts(root: &Path) -> R<String> {
     use windows::core::{Interface, HSTRING};
@@ -760,6 +792,11 @@ pub fn shortcuts(root: &Path) -> R<String> {
     use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs, IShellLinkW, SHGetKnownFolderPath, ShellLink, KF_FLAG_DEFAULT};
 
     let ico = root.join("gta6.ico");
+    if !ico.is_file() {
+        if let Some(b) = game_icon(Path::new(&game_dir(root).0)) {
+            fs::write(&ico, b)?;
+        }
+    }
     let icon = if ico.is_file() { ico } else { std::env::current_exe()? };
     let cmd = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
     unsafe {
@@ -801,6 +838,26 @@ mod tests {
             shortcut_args(Path::new(r"E:\GTA-VI\Larp")),
             r#"/c powershell -NoProfile -ExecutionPolicy Bypass -File "E:\GTA-VI\Larp\bin\launch.ps1" || pause"#
         );
+    }
+
+    #[test]
+    fn builds_icon_from_game_logos() {
+        let d = std::env::temp_dir().join("vi-tools-icon-test");
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let png = |w: u32| [b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".as_slice(), &w.to_be_bytes(), &w.to_be_bytes(), b"rest"].concat();
+        fs::write(d.join("xbs_logo_150.png"), png(150)).unwrap();
+        fs::write(d.join("xbs_logo_44.png"), png(44)).unwrap();
+        fs::write(d.join("xbs_logo_480.png"), png(480)).unwrap();
+        fs::write(d.join("other.png"), png(32)).unwrap();
+        let ico = game_icon(&d).unwrap();
+        assert_eq!(&ico[..6], &[0, 0, 1, 0, 2, 0]);
+        assert_eq!((ico[6], ico[22]), (44, 150));
+        let at = u32::from_le_bytes(ico[18..22].try_into().unwrap()) as usize;
+        assert_eq!(&ico[at..at + 4], b"\x89PNG");
+        assert_eq!(ico.len(), 6 + 32 + 2 * png(1).len());
+        assert!(game_icon(&d.join("nothing")).is_none());
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -888,7 +888,7 @@ impl App {
             (Tab::Releases, "Releases", Some(self.version_state().0)),
             (Tab::Nvidia, "NVIDIA profile", Some(self.nv_state().0)),
             (Tab::Framegen, "Frame generation", Some(self.fg_state().0)),
-            (Tab::Game, "Game folder", Some(self.game_state().0)),
+            (Tab::Game, "Game", Some(self.game_state().0)),
         ];
         for (t, name, tone) in items {
             let on = self.tab == t;
@@ -1062,7 +1062,7 @@ impl App {
 
     fn card_game(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
         let (tone, state) = self.game_state();
-        Self::card_head(ui, "Game folder", tone, state);
+        Self::card_head(ui, "Game", tone, state);
         ui.label(RichText::new(format!("Folder with {}", install::GAME_EXE)).size(12.5).color(MUTED));
         ui.add_space(6.0);
         let path = if self.game.0.is_empty() { "not set".to_string() } else { self.game.0.clone() };
@@ -1464,14 +1464,15 @@ impl App {
     }
 
     fn game_tab(&mut self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
-        page_title(ui, "Game folder", &format!("The folder with {}, kept in game-dir.txt.", install::GAME_EXE));
+        page_title(ui, "Game", "Game folder, button icons, add-ons and shortcuts.");
         let (tone, state) = self.game_state();
         card(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("game-dir.txt").font(semibold(16.0)).color(TEXT));
+                ui.label(RichText::new("Game folder").font(semibold(16.0)).color(TEXT));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| pill(ui, tone, state));
             });
+            ui.label(RichText::new(format!("The folder with {}, kept in game-dir.txt.", install::GAME_EXE)).color(MUTED));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let w = (ui.available_width() - 190.0).max(240.0);
@@ -1539,7 +1540,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(RichText::new("Shortcuts").font(semibold(16.0)).color(TEXT));
-                        ui.label(RichText::new("\"GTA VI\" on your desktop and in the Start menu starts the game through bin\\launch.ps1. Put a gta6.ico in the Larp folder to give it that icon.").color(MUTED));
+                        ui.label(RichText::new("\"GTA VI\" on your desktop and in the Start menu starts the game through bin\\launch.ps1. Its icon is gta6.ico in the Larp folder, made from the game's own logo if there is none.").color(MUTED));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.add(secondary("Add shortcuts")).clicked() {
