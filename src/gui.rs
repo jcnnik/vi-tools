@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use eframe::egui::{self, vec2, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText, Stroke};
 
+use crate::dlc::{self, DlcStatus};
 use crate::fgfix::{self, FgStatus, FileState, Launch};
 use crate::framegen::{self, Gen, MfgStatus};
 use crate::gpu::{self, Adapter};
@@ -323,6 +324,8 @@ enum Action {
     SaveGameDir,
     PickGameDir,
     SetPrompts(&'static str),
+    DlcSetup,
+    DlcRemove,
     Shortcut,
     PickRoot,
     UseRoot,
@@ -384,6 +387,7 @@ struct App {
     game_input: String,
     /// LARP_PROMPTS as larp will get it, and where it is set.
     prompts: Option<(String, fgfix::Source)>,
+    dlc: DlcStatus,
     focused: bool,
     self_update: Option<(Arc<update::Release>, SelfState)>,
     self_check: SelfCheck,
@@ -441,6 +445,7 @@ impl App {
             game: (String::new(), false),
             game_input: String::new(),
             prompts: None,
+            dlc: DlcStatus::default(),
             focused: true,
             self_update: None,
             self_check: SelfCheck::Unknown,
@@ -489,6 +494,7 @@ impl App {
         }
         self.game = game;
         self.prompts = fgfix::scripts(&root).0.effective("larp_prompts", fgfix::menu_value(&root, "prompts"));
+        self.dlc = dlc::status(&root);
         self.full = install::full_by_default(&root);
         if self.has_nvidia() {
             self.w.spawn_quiet(|w| w.send(Event::Nv(nv::status())));
@@ -811,6 +817,16 @@ impl App {
                 }
                 self.check_all();
             }
+            Action::DlcSetup => {
+                let Some(root) = self.root.clone() else { return };
+                self.busy = Some("Setting up add-ons".into());
+                self.w.spawn("Add-ons", move |w| dlc::setup(&root, w));
+            }
+            Action::DlcRemove => {
+                let Some(root) = self.root.clone() else { return };
+                self.busy = Some("Removing the add-on loader".into());
+                self.w.spawn("Add-ons", move |_| dlc::remove(&root));
+            }
             Action::PickGameDir => {
                 if let Some(d) = pick_folder() {
                     self.game_input = d.display().to_string();
@@ -1059,6 +1075,8 @@ impl App {
         ui.label(RichText::new(layout).size(12.5).color(MUTED));
         let icons = self.prompts.as_ref().and_then(|(v, _)| prompts_index(v)).map_or("-", |i| PROMPTS[i].0);
         ui.label(RichText::new(format!("Button icons: {icons}")).size(12.5).color(MUTED));
+        let addons = if self.dlc.done() { "on" } else if self.dlc.any() { "incomplete" } else { "off" };
+        ui.label(RichText::new(format!("Add-ons: {addons}")).size(12.5).color(MUTED));
         ui.add_space(10.0);
         let b = if self.game.1 { secondary("Change") } else { attention("Set game folder") };
         if wide(ui, true, b).clicked() {
@@ -1483,6 +1501,36 @@ impl App {
                 }
             });
             ui.label(RichText::new("Written as LARP_PROMPTS to user.ps1 (bin\\launch.ps1 in the old layout). Takes effect at the next game start.").size(12.0).color(FAINT));
+        });
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let d = &self.dlc;
+            let (tone, state) = if d.done() { (Tone::Good, "On") } else if d.any() { (Tone::Warn, "Incomplete") } else { (Tone::Quiet, "Off") };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Add-ons").font(semibold(16.0)).color(TEXT));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| pill(ui, tone, state));
+            });
+            ui.label(RichText::new("larp's offline store reports every add-on as not owned. larp-mod-loader makes it report the game's add-ons as owned, without touching larp.exe.").color(MUTED));
+            ui.add_space(6.0);
+            let yes = |b: bool| if b { "OK" } else { "missing" };
+            rows(ui, "dlc", &[
+                (&format!("Loader {} (bin\\xinput1_4.dll)", dlc::VERSION), yes(d.loader).into(), if d.loader { SUCCESS } else { MUTED }),
+                ("Plugin (mods\\xstore-durables.dll)", yes(d.plugin).into(), if d.plugin { SUCCESS } else { MUTED }),
+                ("durables.txt", if d.ids { dlc::NAMES.join(", ") } else { "missing".into() }, if d.ids { SUCCESS } else { MUTED }),
+                ("Last game start", d.valid.map_or("no log yet".into(), |n| format!("{n} add-on checks answered as owned")), if d.valid.unwrap_or(0) > 0 { SUCCESS } else { MUTED }),
+            ]);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let free = self.busy.is_none();
+                if ui.add_enabled(free && !d.done(), primary("Set up")).clicked() {
+                    act.push(Action::DlcSetup);
+                }
+                if ui.add_enabled(free && d.any(), secondary("Remove")).clicked() {
+                    act.push(Action::DlcRemove);
+                }
+            });
+            ui.label(RichText::new("Downloads larp-mod-loader from GitHub (github.com/Koscheiles/larp-mod-loader), checked against a pinned SHA-256. Only for add-ons you own.").size(12.0).color(FAINT));
         });
         if cfg!(windows) {
             ui.add_space(12.0);

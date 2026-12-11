@@ -21,6 +21,7 @@ It is a single Windows executable with nothing else to install. VI Tools is not 
   - In every case the F10 values (upscaler, frame generator, multiplier, Reflex) are written to larp's `settings.ini`, so the game starts set up.
 - **Pacing backend.** On RTX 40 and 50, switches DLSS frame generation between larp's own NGX path and NVIDIA Streamline (see [larpcity/larp#3757](https://git.larpcity.xyz/larpcity/larp/issues/3757)) and shows where the setting comes from (`user.ps1`, `user.env`, `bin\launch.ps1` or the F10 menu).
 - **Button icons.** On the Game folder page you choose which buttons the game shows: Auto (by the controller connected), Xbox, PlayStation or PC (keyboard keys). VI Tools writes the choice as `LARP_PROMPTS` to `user.ps1`.
+- **Add-ons.** larp's offline store reports every add-on as not owned. On the Game folder page, "Set up" downloads [larp-mod-loader](https://github.com/Koscheiles/larp-mod-loader) 1.0.1 from its GitHub release, checked against a pinned SHA-256, and installs `bin\xinput1_4.dll` and `mods\xstore-durables.dll`. It writes the game's add-on Store IDs (`9PN4LLBR8RCH` Ultimate Edition Upgrade, `9PLVSSH8849X` Vintage Vice City Pack) to `mods\durables.txt` and keeps any IDs already there. The IDs go into that file because `bin\launch.ps1` clears every `LARP_*` variable, including `LARP_DURABLES`. After a game start, the page shows how many add-on checks the plugin answered as owned (from `mods\xstore-durables.log`). Remove deletes both DLLs. `larp.exe` is not changed.
 - **What still needs doing.** Everything that waits for a click is orange with a warning sign: the buttons, the status pills, the sidebar and the recommended shader heap. Green means done.
 - **Old and new layout.** From LarpCity v1.3.1 on, your own launch lines belong in `Larp\user.ps1`. When you update from an older version, VI Tools moves your own `LARP_*` lines from `bin\launch.ps1` into `user.ps1`.
 - **Checks itself.** Everything is read again at start, after each action and when you come back to the window.
@@ -34,7 +35,7 @@ It is a single Windows executable with nothing else to install. VI Tools is not 
 
 Windows SmartScreen may warn on the first start because the program is not signed: click "More info", then "Run anyway".
 
-VI Tools downloads LarpCity releases from GitHub (from `git.larpcity.xyz` when GitHub is unreachable), and its own updates and the frame generation tools (NVIDIA Streamline, OptiScaler and MFG Unlocker) from GitHub. No other data is sent. OptiScaler and MFG Unlocker are third-party tools under their own licences; MFG Unlocker's DLL is not signed.
+VI Tools downloads LarpCity releases from GitHub (from `git.larpcity.xyz` when GitHub is unreachable), and its own updates, the frame generation tools (NVIDIA Streamline, OptiScaler and MFG Unlocker) and larp-mod-loader from GitHub. No other data is sent. OptiScaler, MFG Unlocker and larp-mod-loader are third-party tools under their own licences; the DLLs of MFG Unlocker and larp-mod-loader are not signed.
 
 ## Building
 

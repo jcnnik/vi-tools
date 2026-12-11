@@ -425,7 +425,7 @@ pub fn status(root: &Path, gen: Gen) -> MfgStatus {
 }
 
 /// larp.exe is running: Windows refuses to open it for writing (sharing violation).
-fn game_running(root: &Path) -> bool {
+pub fn game_running(root: &Path) -> bool {
     matches!(fs::OpenOptions::new().write(true).open(bin(root).join("larp.exe")), Err(e) if e.raw_os_error() == Some(32))
 }
 

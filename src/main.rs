@@ -5,6 +5,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod dlc;
 mod fgfix;
 mod framegen;
 mod gpu;
