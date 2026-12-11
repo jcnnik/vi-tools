@@ -12,7 +12,7 @@ use eframe::egui::{self, vec2, Align, Color32, CornerRadius, FontFamily, FontId,
 use crate::fgfix::{self, FgStatus, FileState, Launch};
 use crate::framegen::{self, Gen, MfgStatus};
 use crate::gpu::{self, Adapter};
-use crate::install::{self, Gpu, Release};
+use crate::install::{self, Gpu, Host, Release};
 use crate::nv::{self, Change, Gsync};
 use crate::task::{Event, Level, Question, Worker};
 use crate::update;
@@ -169,6 +169,20 @@ fn primary(text: impl Into<String>) -> egui::Button<'static> {
         .min_size(vec2(0.0, 32.0))
 }
 
+/// Orange button with a warning sign: something still needs doing here. Green stays for "done".
+fn attention(text: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(format!("⚠ {}", text.into())).font(medium(13.5)).color(BG))
+        .fill(WARNING)
+        .stroke(Stroke::NONE)
+        .corner_radius(6)
+        .min_size(vec2(0.0, 32.0))
+}
+
+/// Orange line with a warning sign under a control that still needs a click.
+fn todo_note(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(format!("⚠ {text}")).size(12.5).color(WARNING));
+}
+
 /// Outlined button for everything else.
 fn secondary(text: impl Into<String>) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.into()).font(medium(13.0)).color(TEXT)).corner_radius(6).min_size(vec2(0.0, 32.0))
@@ -179,16 +193,22 @@ fn ghost(text: impl Into<String>) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.into()).color(MUTED)).frame_when_inactive(false)
 }
 
-/// "● Connected": a dot and a word on a faint tint of the same color, sized to its text.
+/// "● Connected": a dot and a word on a faint tint of the same color, sized to its text. States that
+/// ask for something (Warn, Bad) get a warning sign in place of the dot.
 fn pill(ui: &mut egui::Ui, tone: Tone, text: &str) {
     let c = tone.color();
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), medium(12.0), c);
-    let size = vec2(galley.size().x + 29.0, 22.0);
+    let todo = matches!(tone, Tone::Warn | Tone::Bad);
+    let text = if todo { format!("⚠ {text}") } else { text.to_owned() };
+    let galley = ui.painter().layout_no_wrap(text, medium(12.0), c);
+    let size = vec2(galley.size().x + if todo { 20.0 } else { 29.0 }, 22.0);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(255), c.gamma_multiply(0.14));
-    p.circle_filled(egui::pos2(rect.left() + 12.0, rect.center().y), 3.0, c);
-    p.galley(egui::pos2(rect.left() + 20.0, rect.center().y - galley.size().y / 2.0), galley, c);
+    if !todo {
+        p.circle_filled(egui::pos2(rect.left() + 12.0, rect.center().y), 3.0, c);
+    }
+    let x = rect.left() + if todo { 10.0 } else { 20.0 };
+    p.galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, c);
 }
 
 /// A button across the whole width, its text centered.
@@ -203,14 +223,28 @@ fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 
 /// A choice of a few values in one framed row, as Unscene's filter. Returns the one clicked.
 fn segmented(ui: &mut egui::Ui, enabled: bool, options: &[&str], selected: Option<usize>) -> Option<usize> {
+    segmented_rec(ui, enabled, options, selected, None)
+}
+
+/// `segmented` with one option to point the player at: orange with a warning sign while not chosen,
+/// tinted green once it is.
+fn segmented_rec(ui: &mut egui::Ui, enabled: bool, options: &[&str], selected: Option<usize>, recommended: Option<usize>) -> Option<usize> {
     let mut clicked = None;
     Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, BORDER)).corner_radius(7).inner_margin(Margin::same(2)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         ui.horizontal(|ui| {
             for (i, o) in options.iter().enumerate() {
                 let on = selected == Some(i);
-                let b = egui::Button::new(RichText::new(*o).font(medium(13.0)).color(if on { TEXT } else { MUTED }))
-                    .fill(if on { BORDER } else { Color32::TRANSPARENT })
+                let rec = recommended == Some(i);
+                let (text, fill) = match (on, rec) {
+                    (true, true) => (TEXT, SUCCESS.gamma_multiply(0.3)),
+                    (true, false) => (TEXT, BORDER),
+                    (false, true) => (BG, WARNING),
+                    (false, false) => (MUTED, Color32::TRANSPARENT),
+                };
+                let label = if rec && !on { format!("⚠ {o}") } else { o.to_string() };
+                let b = egui::Button::new(RichText::new(label).font(medium(13.0)).color(text))
+                    .fill(fill)
                     .stroke(Stroke::NONE)
                     .corner_radius(5)
                     .min_size(vec2(0.0, 28.0));
@@ -288,6 +322,7 @@ enum Action {
     FgRemove,
     SaveGameDir,
     PickGameDir,
+    SetPrompts(&'static str),
     Shortcut,
     PickRoot,
     UseRoot,
@@ -323,6 +358,8 @@ struct App {
     tab: Tab,
     releases: Option<Arc<Vec<Release>>>,
     releases_err: Option<String>,
+    /// Where the shown list came from: GitHub, or LarpCity's Gitea after a fallback.
+    releases_from: Host,
     sel: Option<String>,
     full: bool,
     confirm: bool,
@@ -345,6 +382,8 @@ struct App {
     mult_chosen: bool,
     game: (String, bool),
     game_input: String,
+    /// LARP_PROMPTS as larp will get it, and where it is set.
+    prompts: Option<(String, fgfix::Source)>,
     focused: bool,
     self_update: Option<(Arc<update::Release>, SelfState)>,
     self_check: SelfCheck,
@@ -383,6 +422,7 @@ impl App {
             tab: Tab::Overview,
             releases: None,
             releases_err: None,
+            releases_from: Host::GitHub,
             sel: None,
             full: false,
             confirm: false,
@@ -400,6 +440,7 @@ impl App {
             mult_chosen: false,
             game: (String::new(), false),
             game_input: String::new(),
+            prompts: None,
             focused: true,
             self_update: None,
             self_check: SelfCheck::Unknown,
@@ -447,6 +488,7 @@ impl App {
             self.game_input = game.0.clone();
         }
         self.game = game;
+        self.prompts = fgfix::scripts(&root).0.effective("larp_prompts", fgfix::menu_value(&root, "prompts"));
         self.full = install::full_by_default(&root);
         if self.has_nvidia() {
             self.w.spawn_quiet(|w| w.send(Event::Nv(nv::status())));
@@ -478,7 +520,7 @@ impl App {
     fn check_releases(&mut self) {
         self.releases = None;
         self.releases_err = None;
-        self.w.spawn_quiet(|w| w.send(Event::Releases(install::fetch_releases().map_err(|e| e.to_string()))));
+        self.w.spawn_quiet(|w| w.send(Event::Releases(install::fetch_releases(w))));
     }
 
     fn log(&mut self, l: Level, s: impl Into<String>) {
@@ -493,8 +535,9 @@ impl App {
             match e {
                 Event::Log(l, s) => self.log(l, s),
                 Event::Progress(p) => self.progress = p,
-                Event::Releases(Ok(v)) => {
-                    self.log(Level::Info, format!("Loaded {} releases from {}/{}.", v.len(), install::HOST, install::REPO));
+                Event::Releases(Ok((from, v))) => {
+                    self.log(Level::Info, format!("Loaded {} releases from {}/{}.", v.len(), from.domain(), install::REPO));
+                    self.releases_from = from;
                     self.releases = Some(Arc::new(v));
                     self.preselect();
                 }
@@ -611,8 +654,8 @@ impl App {
     fn version_state(&self) -> (Tone, String) {
         let card = self.gpu.map_or("this graphics card", Gpu::label);
         match self.versions() {
-            Versions::Loading => (Tone::Quiet, format!("Checking {}", install::HOST)),
-            Versions::Failed => (Tone::Bad, format!("{} unreachable", install::HOST)),
+            Versions::Loading => (Tone::Quiet, "Checking GitHub".into()),
+            Versions::Failed => (Tone::Bad, "GitHub and git.larpcity.xyz unreachable".into()),
             Versions::None if self.gpu.is_none() => (Tone::Warn, "Graphics card not detected".into()),
             Versions::None => (Tone::Warn, format!("No releases for {card}")),
             Versions::Current => (Tone::Good, "Up to date".into()),
@@ -760,6 +803,14 @@ impl App {
                 }
                 self.game = install::game_dir(&root);
             }
+            Action::SetPrompts(v) => {
+                let Some(root) = self.root.clone() else { return };
+                match fgfix::set_var(&root, "LARP_PROMPTS", Some(v)) {
+                    Ok(_) => self.log(Level::Ok, format!("Button icons: LARP_PROMPTS = {v}, from the next game start.")),
+                    Err(e) => self.log(Level::Error, format!("Button icons: {e}")),
+                }
+                self.check_all();
+            }
             Action::PickGameDir => {
                 if let Some(d) = pick_folder() {
                     self.game_input = d.display().to_string();
@@ -832,10 +883,9 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(name).font(medium(13.5)).color(if on { TEXT } else if enabled { MUTED } else { FAINT }));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // Only states that ask for something get a dot: green everywhere is noise.
+                        // Only states that ask for something get a sign: green everywhere is noise.
                         if let Some(tone) = tone.filter(|t| matches!(t, Tone::Warn | Tone::Bad)) {
-                            let (rr, _) = ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
-                            ui.painter().circle_filled(rr.center(), 3.5, tone.color());
+                            ui.label(RichText::new("⚠").font(medium(13.0)).color(tone.color()));
                         }
                     });
                 });
@@ -969,7 +1019,7 @@ impl App {
         };
         rows(ui, "ov_nv", &[("Shader heap", heap, TEXT), ("G-SYNC", gsync, TEXT)]);
         ui.add_space(10.0);
-        let b = if tone == Tone::Bad || tone == Tone::Warn { primary("Configure") } else { secondary("Configure") };
+        let b = if tone == Tone::Bad || tone == Tone::Warn { attention("Configure") } else { secondary("Configure") };
         if wide(ui, self.has_nvidia(), b).clicked() {
             act.push(Action::Tab(Tab::Nvidia));
         }
@@ -988,7 +1038,7 @@ impl App {
         };
         rows(ui, "ov_fg", &[("Multiplier", mult, TEXT), ("Backend", backend.to_string(), TEXT)]);
         ui.add_space(10.0);
-        let b = if tone == Tone::Good { secondary("Configure") } else { primary("Set up") };
+        let b = if tone == Tone::Good { secondary("Configure") } else { attention("Set up") };
         if wide(ui, true, b).clicked() {
             act.push(Action::Tab(Tab::Framegen));
         }
@@ -1007,8 +1057,10 @@ impl App {
             None => "",
         };
         ui.label(RichText::new(layout).size(12.5).color(MUTED));
+        let icons = self.prompts.as_ref().and_then(|(v, _)| prompts_index(v)).map_or("-", |i| PROMPTS[i].0);
+        ui.label(RichText::new(format!("Button icons: {icons}")).size(12.5).color(MUTED));
         ui.add_space(10.0);
-        let b = if self.game.1 { secondary("Change") } else { primary("Set game folder") };
+        let b = if self.game.1 { secondary("Change") } else { attention("Set game folder") };
         if wide(ui, true, b).clicked() {
             act.push(Action::Tab(Tab::Game));
         }
@@ -1043,6 +1095,9 @@ impl App {
                         }
                     });
                 });
+                if self.releases_from == Host::Gitea {
+                    ui.label(RichText::new(format!("⚠ GitHub unreachable: list from {} (fallback).", Host::Gitea.domain())).size(12.0).color(WARNING));
+                }
                 ui.add_space(4.0);
                 let cur = Gpu::ALL.iter().position(|g| Some(*g) == self.gpu);
                 if let Some(i) = segmented(ui, true, &["NVIDIA", "AMD", "Intel Arc"], cur) {
@@ -1139,7 +1194,7 @@ impl App {
                             act.push(Action::Full(use_full));
                             act.push(Action::AskInstall);
                         }
-                        ui.hyperlink_to(RichText::new("Release page").color(MUTED), format!("https://{}/{}/releases/tag/{}", install::HOST, install::REPO, r.tag_name));
+                        ui.hyperlink_to(RichText::new("Release page").color(MUTED), format!("https://{}/{}/releases/tag/{}", self.releases_from.domain(), install::REPO, r.tag_name));
                     });
                 });
                 ui.label(
@@ -1225,8 +1280,12 @@ impl App {
         let cur = status.and_then(|s| s.heap_mb()).and_then(|mb| nv::SIZES_MB.iter().position(|&x| x == mb));
         let labels: Vec<String> = nv::SIZES_MB.iter().map(|mb| if *mb == rec { format!("{mb} MiB, recommended") } else { format!("{mb} MiB") }).collect();
         let opts: Vec<&str> = labels.iter().map(String::as_str).collect();
-        if let Some(i) = segmented(ui, idle, &opts, cur) {
+        let rec_i = nv::SIZES_MB.iter().position(|&x| x == rec);
+        if let Some(i) = segmented_rec(ui, idle, &opts, cur, rec_i) {
             act.push(Action::Nv(Change { heap_mb: Some(nv::SIZES_MB[i]), gsync_off: None }));
+        }
+        if cur != rec_i && status.is_some() {
+            todo_note(ui, &format!("Not set yet: click the orange {rec} MiB button."));
         }
         ui.add_space(14.0);
         section(ui, "G-SYNC for larp.exe");
@@ -1288,11 +1347,20 @@ impl App {
                     act.push(Action::SetMult(mults[i]));
                 }
             });
+            // Set up installs MFG Unlocker at 2x too; say so here, not only once 3x is picked.
+            if self.mult == 2 && matches!(gen, Gen::Rtx40 | Gen::Rtx2030) {
+                let text = "MFG Unlocker is installed at 2x too (recommended): then 3x and more work straight from the F10 menu.";
+                if self.mfg.as_ref().is_some_and(|m| m.ready()) {
+                    ui.label(RichText::new(text).size(12.5).color(MUTED));
+                } else {
+                    todo_note(ui, text);
+                }
+            }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let ready = self.mfg.as_ref().is_some_and(|m| m.ready());
                 let label = if ready { format!("Apply {}x again", self.mult) } else { format!("Set up for {}x", self.mult) };
-                let b = if ready { secondary(label) } else { primary(label) };
+                let b = if ready { secondary(label) } else { attention(label) };
                 if ui.add_enabled(idle && self.root.is_some(), b).clicked() {
                     act.push(Action::FgSetup);
                 }
@@ -1315,7 +1383,7 @@ impl App {
                     egui::Grid::new("needs").num_columns(3).spacing([20.0, 9.0]).show(ui, |ui| {
                         for n in &m.needs {
                             ui.label(RichText::new(&n.what).color(TEXT));
-                            pill(ui, if n.ok { Tone::Good } else { Tone::Bad }, if n.ok { "OK" } else { "Missing" });
+                            pill(ui, if n.ok { Tone::Good } else { Tone::Warn }, if n.ok { "OK" } else { "Missing" });
                             ui.label(RichText::new(&n.detail).font(mono(11.5)).color(FAINT));
                             ui.end_row();
                         }
@@ -1349,7 +1417,7 @@ impl App {
                         ui.label(RichText::new(format!("set in {}", f.source.label())).color(FAINT));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if f.launch == Launch::Streamline && !f.done() {
-                                if ui.add_enabled(idle, primary("Download missing files")).clicked() {
+                                if ui.add_enabled(idle, attention("Download missing files")).clicked() {
                                     act.push(Action::FgApply);
                                 }
                             } else if f.launch == Launch::Streamline && ui.add_enabled(idle, secondary("Verify files")).clicked() {
@@ -1397,6 +1465,24 @@ impl App {
                     act.push(Action::SaveGameDir);
                 }
             });
+        });
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Button icons").font(semibold(16.0)).color(TEXT));
+            ui.label(RichText::new("Which buttons the game shows. Auto follows the controller connected; PC shows keyboard keys.").color(MUTED));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let names = PROMPTS.map(|p| p.0);
+                let cur = self.prompts.as_ref().and_then(|(v, _)| prompts_index(v));
+                if let Some(i) = segmented(ui, self.busy.is_none(), &names, cur) {
+                    act.push(Action::SetPrompts(PROMPTS[i].1));
+                }
+                if let Some((_, src)) = &self.prompts {
+                    ui.label(RichText::new(format!("set in {}", src.label())).color(FAINT));
+                }
+            });
+            ui.label(RichText::new("Written as LARP_PROMPTS to user.ps1 (bin\\launch.ps1 in the old layout). Takes effect at the next game start.").size(12.0).color(FAINT));
         });
         if cfg!(windows) {
             ui.add_space(12.0);
@@ -1727,6 +1813,20 @@ fn setup_note(g: Gen) -> String {
         ),
         Gen::Rtx50 => "Sets the F10 values: upscaler DLSS, frame generator DLSS, Reflex on. Nothing is downloaded.".into(),
         _ => "Sets the F10 values: upscaler FSR, frame generator MVFG. Nothing is downloaded.".into(),
+    }
+}
+
+/// The button icon choices and the LARP_PROMPTS value each writes.
+const PROMPTS: [(&str, &str); 4] = [("Auto", "auto"), ("Xbox", "xbox"), ("PlayStation", "playstation"), ("PC", "keys")];
+
+/// Which of PROMPTS a LARP_PROMPTS value is, aliases included (as larp reads them).
+fn prompts_index(v: &str) -> Option<usize> {
+    match v {
+        "auto" => Some(0),
+        "xbox" => Some(1),
+        "playstation" | "ps" | "dualsense" => Some(2),
+        "keys" | "keycaps" | "keyboard" | "kb" => Some(3),
+        _ => None,
     }
 }
 

@@ -4,7 +4,7 @@ use std::sync::mpsc::{channel, Sender};
 use std::time::{Duration, Instant};
 
 use crate::fgfix::FgStatus;
-use crate::install::Release;
+use crate::install::{Host, Release};
 use crate::nv;
 
 pub type R<T> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -28,7 +28,8 @@ pub enum Event {
     Log(Level, String),
     /// None ends the progress bar.
     Progress(Option<(String, u64, u64)>),
-    Releases(Result<Vec<Release>, String>),
+    /// The list and the host it came from (GitHub, or LarpCity's Gitea after a fallback).
+    Releases(Result<(Host, Vec<Release>), String>),
     Ask(Question),
     /// Ok(None): no NVIDIA driver.
     Nv(Result<Option<nv::Status>, String>),

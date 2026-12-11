@@ -1,4 +1,4 @@
-//! Releases of larpcity/larp (git.larpcity.xyz) for this PC's graphics card, and installing the chosen UPDATE or FULL zip
+//! Releases of larpcity/larp (GitHub, else git.larpcity.xyz) for this PC's graphics card, and installing the chosen UPDATE or FULL zip
 //! in place. Saves, cache and settings are never touched, every replaced file is backed up, and
 //! scripts you changed yourself are merged with the new version.
 use std::collections::HashSet;
@@ -12,9 +12,24 @@ use zip::ZipArchive;
 
 use crate::task::{Throttle, Worker, R};
 
-/// LarpCity's own Gitea, its only official source since GitHub suspended the old account. Releases
-/// that show up on github.com/larpcity/larp now are not the team's, so GitHub is not asked at all.
-pub const HOST: &str = "git.larpcity.xyz";
+/// Where the release list comes from. LarpCity publishes on GitHub again, so that is asked first; its
+/// own Gitea, the only source while the GitHub account was suspended, is the fallback.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Host {
+    GitHub,
+    Gitea,
+}
+
+impl Host {
+    pub fn domain(self) -> &'static str {
+        match self {
+            Host::GitHub => "github.com",
+            Host::Gitea => "git.larpcity.xyz",
+        }
+    }
+}
+
+/// The same repo path on both hosts.
 pub const REPO: &str = "larpcity/larp";
 pub const UA: &str = concat!("vi-tools/", env!("CARGO_PKG_VERSION"));
 /// Where installed zips and backups are kept. The name predates VI Tools and stays for existing folders.
@@ -145,30 +160,49 @@ pub fn agent() -> &'static ureq::Agent {
     })
 }
 
-pub fn fetch_releases() -> R<Vec<Release>> {
+/// The release list from GitHub, else from LarpCity's Gitea, and the host it came from.
+pub fn fetch_releases(w: &Worker) -> Result<(Host, Vec<Release>), String> {
     // Debug builds only: releases from a file, to try the window without the server.
     #[cfg(debug_assertions)]
     if let Some(p) = std::env::var_os("LARP_UPDATER_RELEASES") {
-        return Ok(serde_json::from_slice(&fs::read(p)?)?);
+        let read = || -> R<Vec<Release>> { Ok(serde_json::from_slice(&fs::read(&p)?)?) };
+        return read().map(|v| (Host::GitHub, v)).map_err(|e| e.to_string());
     }
-    // Gitea serves at most 50 per page.
-    let url = format!("https://{HOST}/api/v1/repos/{REPO}/releases?limit=50");
+    match fetch_from(Host::GitHub) {
+        Ok(v) => Ok((Host::GitHub, v)),
+        Err(e) => {
+            w.warn(format!("GitHub: {e}. Trying {} instead.", Host::Gitea.domain()));
+            fetch_from(Host::Gitea).map(|v| (Host::Gitea, v)).map_err(|e2| format!("GitHub: {e}; {}: {e2}", Host::Gitea.domain()))
+        }
+    }
+}
+
+fn fetch_from(host: Host) -> R<Vec<Release>> {
+    let (url, per_page) = match host {
+        Host::GitHub => (format!("https://api.github.com/repos/{REPO}/releases?per_page=100"), 100),
+        // Gitea serves at most 50 per page.
+        Host::Gitea => (format!("https://{}/api/v1/repos/{REPO}/releases?limit=50", host.domain()), 50),
+    };
     let mut all = Vec::new();
     for page in 1.. {
-        let v: Vec<Release> = agent().get(&format!("{url}&page={page}")).set("User-Agent", UA).call()?.into_json()?;
+        let v: Vec<Release> =
+            agent().get(&format!("{url}&page={page}")).set("User-Agent", UA).set("Accept", "application/vnd.github+json").call()?.into_json()?;
         let n = v.len();
         all.extend(v);
-        if n < 50 {
+        if n < per_page {
             break;
         }
+    }
+    if all.is_empty() {
+        return Err("no releases".into());
     }
     all.sort_by(|a, b| b.published_at.cmp(&a.published_at));
     Ok(all)
 }
 
-/// Only files on LarpCity's own server are downloaded, whatever URL the release list names.
+/// Only files from LarpCity's repo on GitHub or its Gitea are downloaded, whatever URL the release list names.
 fn official(url: &str) -> bool {
-    url.starts_with(&format!("https://{HOST}/{REPO}/releases/download/"))
+    [Host::GitHub, Host::Gitea].iter().any(|h| url.starts_with(&format!("https://{}/{REPO}/releases/download/", h.domain())))
 }
 
 /// The asset's SHA-256: a digest in the release list if it has one (Gitea gives none), else its line in
@@ -256,7 +290,7 @@ pub fn fetch(url: &str, dest: &Path, want: Option<&str>, size: u64, label: &str,
 /// Downloads a release file from LarpCity's server, checked against the release's SHA256SUMS.txt.
 fn download(r: &Release, a: &Asset, dest: &Path, w: &Worker) -> R<()> {
     if !official(&a.browser_download_url) {
-        return Err(format!("{} is not on {HOST}: not downloaded", a.browser_download_url).into());
+        return Err(format!("{} is not in LarpCity's repo on GitHub or {}: not downloaded", a.browser_download_url, Host::Gitea.domain()).into());
     }
     fetch(&a.browser_download_url, dest, asset_sha256(r, a).as_deref(), a.size, &a.name, w)
 }
@@ -795,17 +829,25 @@ mod tests {
     #[test]
     fn downloads_only_from_larpcity() {
         assert!(official("https://git.larpcity.xyz/larpcity/larp/releases/download/v1.3.0/larp-v1.3.0-windows-FULL.zip"));
-        assert!(!official("https://github.com/larpcity/larp/releases/download/v1.3.0/larp-v1.3.0-windows-FULL.zip"));
+        assert!(official("https://github.com/larpcity/larp/releases/download/v1.3.0/larp-v1.3.0-windows-FULL.zip"));
+        assert!(!official("https://github.com/someone/larp/releases/download/v1.3.0/larp-v1.3.0-windows-FULL.zip"));
+        assert!(!official("https://github.com.evil.example/larpcity/larp/releases/download/v1.3.0/x.zip"));
         assert!(!official("https://git.gtahub.st/gamingwithhomie69/larpcity/releases/download/v1.3.0/x.zip"));
         assert!(!official("https://git.larpcity.xyz.evil.example/larpcity/larp/releases/download/v1.3.0/x.zip"));
         assert!(!official("http://git.larpcity.xyz/larpcity/larp/releases/download/v1.3.0/x.zip"));
     }
 
-    /// Live: the release list and one UPDATE zip from git.larpcity.xyz, checked against SHA256SUMS.txt.
+    /// Live: the release list and one UPDATE zip from each host, checked against its SHA-256.
     #[test]
     #[ignore]
     fn live_larpcity() {
-        let all = fetch_releases().unwrap();
+        for host in [Host::GitHub, Host::Gitea] {
+            live_host(host);
+        }
+    }
+
+    fn live_host(host: Host) {
+        let all = fetch_from(host).unwrap();
         let r = all.iter().find(|r| r.tag_name == "v1.3.0").expect("v1.3.0 listed");
         println!("{} releases, newest {}", all.len(), all[0].tag_name);
         for r in &all {
@@ -897,7 +939,7 @@ mod tests {
                 z.write_all(t.as_bytes()).unwrap();
             }
             z.finish().unwrap();
-            let asset = Asset { name, size: fs::metadata(&p).unwrap().len(), browser_download_url: format!("https://{HOST}/{REPO}/releases/download/{tag}/x"), digest: Some(format!("sha256:{}", sha256_file(&p).unwrap())) };
+            let asset = Asset { name, size: fs::metadata(&p).unwrap().len(), browser_download_url: format!("https://github.com/{REPO}/releases/download/{tag}/x"), digest: Some(format!("sha256:{}", sha256_file(&p).unwrap())) };
             (Release { tag_name: tag.into(), name: None, prerelease: false, draft: false, published_at: Some(date.into()), body: None, assets: vec![asset] }, p)
         };
         let (r131, z131) = mk("v1.3.1", "2026-12-01", files_131);
