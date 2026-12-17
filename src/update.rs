@@ -63,7 +63,7 @@ fn parse_release(json: &str, current: &str) -> Result<Option<Release>, String> {
 }
 
 /// Compares `major.minor.patch`; a leading `v` and suffixes like `-beta` are ignored.
-fn is_newer(tag: &str, current: &str) -> bool {
+pub fn is_newer(tag: &str, current: &str) -> bool {
     fn parse(v: &str) -> Option<[u64; 3]> {
         let core = v.trim().trim_start_matches('v').split(['-', '+']).next()?;
         let mut parts = core.split('.').map(|p| p.parse::<u64>());

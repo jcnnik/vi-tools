@@ -1,16 +1,18 @@
-//! VI Tools: installs releases of larpcity/larp into a Larp folder, checks and sets the NVIDIA driver
-//! profile of larp.exe (shader heap, G-SYNC) and the Streamline frame generation backend, and keeps
-//! itself up to date from its own GitHub releases.
+//! VI Tools: keeps the GTA VI builds next to it (LarpCity, Vodka, Kelvaroq, larp-more-better) and the
+//! Kerosene mod menu in them up to date, sets the NVIDIA driver profile (shader heap, G-SYNC) of each
+//! build, sets up LarpCity's frame generation, and keeps itself up to date from its own GitHub releases.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod builds;
 mod dlc;
 mod fgfix;
 mod framegen;
 mod gpu;
 mod gui;
 mod install;
+mod mods;
 mod nv;
 mod task;
 mod update;
@@ -21,5 +23,5 @@ fn main() -> eframe::Result<()> {
     if args.first().map(String::as_str) == Some(nv::ELEVATED_ARG) {
         std::process::exit(nv::run_elevated(&args[1..]));
     }
-    gui::run(install::find_root(&args))
+    gui::run(builds::bases(&args))
 }

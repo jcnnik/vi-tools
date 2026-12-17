@@ -1,9 +1,11 @@
-//! NVIDIA driver profile of larp.exe: the shader heap (crash 0x887A0005) and G-SYNC.
+//! NVIDIA driver profile of a build's program (larp.exe, vodka.exe, ...): the shader heap (crash
+//! 0x887A0005) and G-SYNC.
 //!
 //! The same way as `larp.exe nv-profile` (larpcity/larp, apps/larp/src/nvprofile.rs, GPL-3.0-or-later):
-//! the driver's own settings through nvapi64.dll, in the profile "Larp (shader heap)", or in the
-//! profile that already holds larp.exe. So `larp.exe nv-profile` shows what this sets, and
-//! `larp.exe nv-profile --remove` takes it away again.
+//! the driver's own settings through nvapi64.dll, in the profile that already holds the program, else
+//! in the build's own profile ("Larp (shader heap)" for larp.exe). So `larp.exe nv-profile` shows what
+//! this sets, and `larp.exe nv-profile --remove` takes it away again. The driver finds programs by file
+//! name only: every build that runs a larp.exe shares one profile.
 //!
 //! Setting ids from NVIDIA's NvApiDriverSettings.h (github.com/NVIDIA/nvapi):
 //! - 0x001ABC0F shader heap in bytes, 512 MiB when unset; larp recommends 1024 or 2048 MiB.
@@ -17,10 +19,31 @@
 pub const HEAP: u32 = 0x001A_BC0F;
 pub const VRR_MODE: u32 = 0x1194_F158;
 pub const VRR_APP_OVERRIDE: u32 = 0x10A8_79CF;
-pub const PROFILE: &str = "Larp (shader heap)";
-pub const EXE: &str = "larp.exe";
 pub const SIZES_MB: [u32; 2] = [1024, 2048];
 pub const ELEVATED_ARG: &str = "--nv-elevated";
+
+/// The programs a change is for, and the profile they go into when no profile holds them yet.
+/// The status shown is the first program's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Target {
+    pub profile: String,
+    pub exes: Vec<String>,
+}
+
+impl Target {
+    pub fn new(profile: &str, exes: &[&str]) -> Self {
+        Self { profile: profile.to_string(), exes: exes.iter().map(|e| e.to_string()).collect() }
+    }
+
+    pub fn exe(&self) -> &str {
+        self.exes.first().map_or("", String::as_str)
+    }
+}
+
+/// A plain file name ending in .exe: what the driver matches programs by.
+fn valid_exe(e: &str) -> bool {
+    e.to_ascii_lowercase().ends_with(".exe") && !e.contains(['\\', '/', ':', '"'])
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Gsync {
@@ -97,8 +120,9 @@ pub fn gsync_of(mode: Option<u32>, app: Option<u32>) -> Gsync {
     }
 }
 
-pub fn args_of(c: Change, out: &str) -> Vec<String> {
-    let mut a = vec![ELEVATED_ARG.to_string()];
+pub fn args_of(c: Change, t: &Target, out: &str) -> Vec<String> {
+    let mut a = vec![ELEVATED_ARG.to_string(), format!("profile={}", t.profile)];
+    a.extend(t.exes.iter().map(|e| format!("exe={e}")));
     if let Some(mb) = c.heap_mb {
         a.push(format!("heap={mb}"));
     }
@@ -109,11 +133,14 @@ pub fn args_of(c: Change, out: &str) -> Vec<String> {
     a
 }
 
-pub fn parse_args(args: &[String]) -> Result<(Change, String), String> {
+pub fn parse_args(args: &[String]) -> Result<(Change, Target, String), String> {
     let mut c = Change::default();
+    let mut t = Target::new("", &[]);
     let mut out = None;
     for a in args {
         match a.split_once('=') {
+            Some(("profile", v)) if !v.trim().is_empty() => t.profile = v.to_string(),
+            Some(("exe", v)) if valid_exe(v) => t.exes.push(v.to_string()),
             Some(("heap", v)) => {
                 let mb: u32 = v.parse().map_err(|_| format!("heap={v}"))?;
                 if !SIZES_MB.contains(&mb) {
@@ -127,16 +154,19 @@ pub fn parse_args(args: &[String]) -> Result<(Change, String), String> {
             _ => return Err(format!("unknown argument {a}")),
         }
     }
-    Ok((c, out.ok_or("out= missing")?))
+    if t.profile.is_empty() || t.exes.is_empty() {
+        return Err("profile= or exe= missing".into());
+    }
+    Ok((c, t, out.ok_or("out= missing")?))
 }
 
-/// `larp-updater.exe --nv-elevated ...`: the elevated half. Writes what it did into out=.
+/// `vi-tools.exe --nv-elevated ...`: the elevated half. Writes what it did into out=.
 pub fn run_elevated(args: &[String]) -> i32 {
-    let (c, out) = match parse_args(args) {
+    let (c, t, out) = match parse_args(args) {
         Ok(x) => x,
         Err(_) => return 3,
     };
-    let (text, code) = match apply(c) {
+    let (text, code) = match apply(c, &t) {
         Ok(lines) => (lines.join("\n"), 0),
         Err(e) => (e.to_string(), 1),
     };
@@ -145,19 +175,19 @@ pub fn run_elevated(args: &[String]) -> i32 {
 }
 
 /// Applies the change in this process, or elevated if the driver wants administrator rights.
-pub fn apply_or_elevate(c: Change) -> Result<Vec<String>, String> {
-    match apply(c) {
+pub fn apply_or_elevate(c: Change, t: &Target) -> Result<Vec<String>, String> {
+    match apply(c, t) {
         Ok(lines) => Ok(lines),
-        Err(NvError::NeedsAdmin) => elevated(c),
+        Err(NvError::NeedsAdmin) => elevated(c, t),
         Err(e) => Err(e.to_string()),
     }
 }
 
 #[cfg(windows)]
-fn elevated(c: Change) -> Result<Vec<String>, String> {
+fn elevated(c: Change, t: &Target) -> Result<Vec<String>, String> {
     let out = std::env::temp_dir().join(format!("vi-tools-nv-{}.txt", std::process::id()));
     let _ = std::fs::remove_file(&out);
-    let params = args_of(c, &out.to_string_lossy()).iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ");
+    let params = args_of(c, t, &out.to_string_lossy()).iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ");
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let code = sys::run_as_admin(&exe, &params)?;
     let text = std::fs::read_to_string(&out).unwrap_or_default();
@@ -170,7 +200,7 @@ fn elevated(c: Change) -> Result<Vec<String>, String> {
 }
 
 #[cfg(not(windows))]
-fn elevated(_: Change) -> Result<Vec<String>, String> {
+fn elevated(_: Change, _: &Target) -> Result<Vec<String>, String> {
     Err("Windows only".into())
 }
 
@@ -205,12 +235,12 @@ pub fn quote(a: &str) -> String {
 pub use drs::{apply, status};
 
 #[cfg(not(windows))]
-pub fn status() -> Result<Option<Status>, String> {
+pub fn status(_: &Target) -> Result<Option<Status>, String> {
     Ok(None)
 }
 
 #[cfg(not(windows))]
-pub fn apply(_: Change) -> Result<Vec<String>, NvError> {
+pub fn apply(_: Change, _: &Target) -> Result<Vec<String>, NvError> {
     Err(NvError::Failed("Windows only".into()))
 }
 
@@ -265,7 +295,7 @@ mod sys {
 mod drs {
     use std::ffi::c_void;
 
-    use super::{gsync_of, Change, NvError, Status, EXE, HEAP, PROFILE, VRR_APP_OVERRIDE, VRR_MODE};
+    use super::{gsync_of, Change, NvError, Status, Target, HEAP, VRR_APP_OVERRIDE, VRR_MODE};
 
     const UNICODE_LEN: usize = 2048;
     type Unicode = [u16; UNICODE_LEN];
@@ -539,16 +569,16 @@ mod drs {
         }
     }
 
-    /// None without an NVIDIA driver.
-    pub fn status() -> Result<Option<Status>, String> {
+    /// The first program's settings; None without an NVIDIA driver.
+    pub fn status(t: &Target) -> Result<Option<Status>, String> {
         let drs = match Drs::open() {
             Ok(d) => d,
             Err(NvError::Failed(s)) if s.contains("nvapi64.dll") => return Ok(None),
             Err(e) => return Err(e.to_string()),
         };
         let r = (|| -> Res<Status> {
-            let ours_exists = drs.find_profile(PROFILE)?.is_some();
-            Ok(match drs.profile_of(EXE)? {
+            let ours_exists = drs.find_profile(&t.profile)?.is_some();
+            Ok(match drs.profile_of(t.exe())? {
                 None => Status { profile: None, heap: None, gsync: super::Gsync::Driver, vrr: (None, None), ours_exists },
                 Some((h, name)) => {
                     let vrr = (drs.own(h, VRR_MODE)?, drs.own(h, VRR_APP_OVERRIDE)?);
@@ -566,40 +596,49 @@ mod drs {
         r.map(Some).map_err(|e| e.to_string())
     }
 
-    pub fn apply(c: Change) -> Res<Vec<String>> {
+    /// Sets the change in the profile of each program: the one that holds it, else `t.profile`.
+    pub fn apply(c: Change, t: &Target) -> Res<Vec<String>> {
         let drs = Drs::open()?;
         let mut out = Vec::new();
-        let (target, name) = match drs.profile_of(EXE)? {
-            Some(x) => x,
-            None => {
-                let h = match drs.find_profile(PROFILE)? {
-                    Some(h) => h,
-                    None => {
-                        out.push(format!("Created the profile \"{PROFILE}\""));
-                        drs.create_profile(PROFILE)?
-                    }
-                };
-                drs.add_app(h, EXE)?;
-                out.push(format!("Added {EXE} to \"{PROFILE}\""));
-                (h, PROFILE.to_string())
+        let mut done: Vec<String> = Vec::new();
+        for exe in &t.exes {
+            let (target, name) = match drs.profile_of(exe)? {
+                Some(x) => x,
+                None => {
+                    let h = match drs.find_profile(&t.profile)? {
+                        Some(h) => h,
+                        None => {
+                            out.push(format!("Created the profile \"{}\"", t.profile));
+                            drs.create_profile(&t.profile)?
+                        }
+                    };
+                    drs.add_app(h, exe)?;
+                    out.push(format!("Added {exe} to \"{}\"", t.profile));
+                    (h, t.profile.clone())
+                }
+            };
+            // Programs in one profile share its settings: set them once.
+            if done.contains(&name) {
+                continue;
             }
-        };
-        if let Some(mb) = c.heap_mb {
-            drs.set(target, HEAP, mb << 20)?;
-            out.push(format!("Shader heap in \"{name}\": {mb} MiB"));
-        }
-        match c.gsync_off {
-            Some(true) => {
-                drs.set(target, VRR_MODE, 0)?;
-                drs.set(target, VRR_APP_OVERRIDE, 1)?;
-                out.push(format!("G-SYNC in \"{name}\": off"));
+            done.push(name.clone());
+            if let Some(mb) = c.heap_mb {
+                drs.set(target, HEAP, mb << 20)?;
+                out.push(format!("Shader heap in \"{name}\": {mb} MiB"));
             }
-            Some(false) => {
-                drs.delete(target, VRR_MODE)?;
-                drs.delete(target, VRR_APP_OVERRIDE)?;
-                out.push(format!("G-SYNC in \"{name}\": back to the driver's global setting"));
+            match c.gsync_off {
+                Some(true) => {
+                    drs.set(target, VRR_MODE, 0)?;
+                    drs.set(target, VRR_APP_OVERRIDE, 1)?;
+                    out.push(format!("G-SYNC in \"{name}\": off"));
+                }
+                Some(false) => {
+                    drs.delete(target, VRR_MODE)?;
+                    drs.delete(target, VRR_APP_OVERRIDE)?;
+                    out.push(format!("G-SYNC in \"{name}\": back to the driver's global setting"));
+                }
+                None => {}
             }
-            None => {}
         }
         drs.save()?;
         Ok(out)
@@ -621,11 +660,14 @@ mod tests {
     #[test]
     fn elevated_args_round_trip() {
         let c = Change { heap_mb: Some(2048), gsync_off: Some(true) };
-        let a = args_of(c, r"C:\Users\Player One\AppData\Local\Temp\x.txt");
+        let t = Target::new("Larp (shader heap)", &["larp.exe", "larp-znver5.exe"]);
+        let a = args_of(c, &t, r"C:\Users\Player One\AppData\Local\Temp\x.txt");
         assert_eq!(a[0], ELEVATED_ARG);
-        let (back, out) = parse_args(&a[1..]).unwrap();
-        assert_eq!(back, c);
+        let (back, t2, out) = parse_args(&a[1..]).unwrap();
+        assert_eq!((back, t2), (c, t));
         assert!(out.ends_with("x.txt"));
+        assert!(parse_args(&["profile=x".into(), r"exe=C:\x\larp.exe".into(), "out=o".into()]).is_err());
+        assert!(parse_args(&["exe=larp.exe".into(), "out=o".into()]).is_err());
         assert_eq!(quote(r"C:\a b\"), r#""C:\a b\\""#);
         assert_eq!(quote("heap=2048"), "heap=2048");
     }

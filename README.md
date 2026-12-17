@@ -2,13 +2,37 @@
 
 # VI Tools
 
-VI Tools keeps a [LarpCity](https://github.com/larpcity/larp) folder up to date and set up. It installs LarpCity releases for your graphics card, sets the NVIDIA driver profile of `larp.exe` and switches DLSS frame generation between larp's own NGX path and NVIDIA Streamline.
+VI Tools keeps several GTA VI builds side by side up to date: [LarpCity](https://github.com/larpcity/larp), [Vodka](https://github.com/skuza-oss/vodka), [Kelvaroq](https://github.com/fablinoo/kelvaroq) and [larp-more-better](https://github.com/larp-more-better/larp-more-better). It also keeps the [Kerosene](https://github.com/ACDevkit/Kerosene) mod menu at one version in all of them and sets the NVIDIA driver profile of each build. For LarpCity it also installs releases for your graphics card and sets up DLSS frame generation.
 
-It is a single Windows executable with nothing else to install. VI Tools is not part of LarpCity and contains no game files.
+It is a single Windows executable with nothing else to install. VI Tools is not part of any of these projects and contains no game files.
 
 ![VI Tools with the Releases page open](assets/screenshot.png)
 
-## Features
+## Folder layout
+
+VI Tools looks for builds in its own folder, in the folder above it, in a `Builds` folder inside either, and one level below those. A layout that works:
+
+```
+GTA-VI\
+  GTA6.Xbox.v1.0.2.1\     the game
+  Builds\
+    Larp\                 LarpCity (BUILD.txt "LarpCity ...", bin\larp.exe)
+    Vodka\                vodka.exe
+    Kelvaroq\             Kelvaroq.exe, kelvaroq-files.json
+    larp-more-better\     BUILD.txt "larp-more-better ..."
+  vi-tools.exe
+```
+
+## Library, builds and mods
+
+- **Library.** One list of every build found, with the installed and the newest version, its state, and a button for the update. Below it, Kerosene in each build.
+- **Updates for every build.** Releases come from the project's GitHub repo, else from its mirror (`git.gtahub.st` for Vodka and larp-more-better, `git.kerosene.gg` for Kerosene). Only files from the project's own release pages are downloaded, and each is checked against the SHA-256 GitHub lists for it, or the release's `SHA256SUMS.txt` on a mirror. Without a checksum nothing is installed. The installed version is read from the build itself: `BUILD.txt` for both larps, the top of Vodka's `CHANGELOG.md`, and Kelvaroq's `RELEASE_NOTES.md`.
+- **Your files stay.** An update of Vodka, Kelvaroq or larp-more-better keeps the player's files (saves, cache, logs, mods, settings such as `launcher-config.json`, `options.ini` or `game-dir.txt`). Every file it replaces goes to `.vi-tools\backup` in the build's folder, and "Roll back" takes the last install back. Old replacement shaders in Vodka's `shader-replace` folder are removed, into the backup.
+- **NVIDIA profile per build.** Shader heap and G-SYNC for `larp.exe`, `vodka.exe`, `kelvaroq-engine.exe` and larp-more-better's `larp.exe` and `larp-znver5.exe`. The driver tells programs apart by file name only, so LarpCity and larp-more-better share one profile, which the page says. Kelvaroq's launcher sets its own heap, so VI Tools only sets G-SYNC there.
+- **Add your own builds.** The "+" next to "Builds" in the sidebar takes the link of a repository on GitHub, or on a Gitea or Forgejo server, and a name. VI Tools downloads the newest release that has a Windows zip into `Builds\<name>` and writes `.vi-tools\source.json` there, so the build is found and updated like the others, with its own NVIDIA profile for the programs in its folder and `bin` folder. Without a SHA-256 for the zip (GitHub's digest or a `SHA256SUMS.txt`) nothing is installed. Settings files (`.ini`, `.cfg`, `.env`) and the usual player folders (`data`, `cache`, `logs`, `mods`, `saves`, `screenshots`) are kept on updates. To remove such a build, delete its folder.
+- **Kerosene in every build at once.** "Update Kerosene in all builds" installs the newest release wherever Kerosene is installed, and each build has its own Install button. For LarpCity, Vodka and larp-more-better the release's own `install.bat` does the work, as Kerosene's `update.bat` does. Kerosene's installer does not know Kelvaroq, so there VI Tools copies the release's `mods` folder into `%LOCALAPPDATA%\Kelvaroq\mods` and keeps replaced files in `Kerosene-backup`. Kerosene and LarpCity's add-on loader both need `bin\xinput1_4.dll`, so VI Tools does not put one over the other.
+
+## LarpCity
 
 - **Releases.** Lists the LarpCity releases for your card (NVIDIA, AMD, Intel Arc), shows which one is installed and installs the update or full package. Saves, cache, settings and `user.ps1` are never touched. Every replaced file goes to `.larp-updater\backup`, and scripts you edited are merged with the new version. The list and the downloads come from LarpCity's GitHub repo, [github.com/larpcity/larp](https://github.com/larpcity/larp/releases), which the team uses again. If GitHub cannot be reached, VI Tools takes them from LarpCity's own server, [git.larpcity.xyz](https://git.larpcity.xyz/larpcity/larp/releases), and says so above the list. Files from anywhere else are not downloaded. Each download is checked against the SHA-256 GitHub publishes, or on git.larpcity.xyz against the release's `SHA256SUMS.txt`.
 - **NVIDIA profile.** Reads and sets the driver's shader heap for `larp.exe` (setting `0x001ABC0F`, 1024 or 2048 MiB), which prevents the `0x887A0005` crash. It works the same way as `larp.exe nv-profile`, in the profile `Larp (shader heap)`. G-SYNC for `larp.exe` can be turned off and back on. Writing needs administrator rights, and Windows asks once per change.
@@ -30,12 +54,12 @@ It is a single Windows executable with nothing else to install. VI Tools is not 
 
 ## Usage
 
-1. Put `vi-tools.exe` in your Larp folder, next to the `bin` folder. Anywhere else, it asks for the folder.
-2. Start it. The overview shows what is installed and what needs attention.
+1. Put `vi-tools.exe` in the folder that holds your builds (see the folder layout above). If it finds none, it asks for the folder.
+2. Start it. The Library shows every build and mod, the installed version and what needs attention.
 
 Windows SmartScreen may warn on the first start because the program is not signed: click "More info", then "Run anyway".
 
-VI Tools downloads LarpCity releases from GitHub (from `git.larpcity.xyz` when GitHub is unreachable), and its own updates, the frame generation tools (NVIDIA Streamline, OptiScaler and MFG Unlocker) and larp-mod-loader from GitHub. No other data is sent. OptiScaler, MFG Unlocker and larp-mod-loader are third-party tools under their own licences; the DLLs of MFG Unlocker and larp-mod-loader are not signed.
+VI Tools downloads the releases of LarpCity, Vodka, Kelvaroq, larp-more-better and Kerosene from GitHub (from their mirrors `git.larpcity.xyz`, `git.gtahub.st` and `git.kerosene.gg` when GitHub is unreachable), and its own updates, the frame generation tools (NVIDIA Streamline, OptiScaler and MFG Unlocker) and larp-mod-loader from GitHub. No other data is sent. OptiScaler, MFG Unlocker, larp-mod-loader and Kerosene are third-party tools under their own licences, and Kerosene's `install.bat` runs from its verified release zip; the DLLs of MFG Unlocker and larp-mod-loader are not signed.
 
 ## Building
 

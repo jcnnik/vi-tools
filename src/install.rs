@@ -125,22 +125,6 @@ fn is_script(rel: &str) -> bool {
     [".ps1", ".cmd", ".bat"].iter().any(|e| rel.to_ascii_lowercase().ends_with(e))
 }
 
-pub fn is_larp_folder(d: &Path) -> bool {
-    d.join("bin").join("larp.exe").is_file()
-}
-
-/// The Larp folder: a folder given as argument, the exe's folder or the working folder.
-pub fn find_root(args: &[String]) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
-    if let Some(d) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
-        candidates.push(d);
-    }
-    if let Ok(d) = std::env::current_dir() {
-        candidates.push(d);
-    }
-    candidates.into_iter().find(|d| is_larp_folder(d))
-}
-
 /// The HTTP client for every download: Mozilla's root certificates and the system's together, so
 /// it works on a fresh Windows (which loads some roots only on demand) and behind a proxy or an
 /// antivirus that inspects TLS (whose root is only in the system store).
@@ -229,7 +213,7 @@ fn sum_in_notes(body: &str, name: &str) -> Option<String> {
     })
 }
 
-fn sum_for(sums: &str, name: &str) -> Option<String> {
+pub fn sum_for(sums: &str, name: &str) -> Option<String> {
     sums.lines().find_map(|l| {
         let (hash, file) = l.trim().split_once(char::is_whitespace)?;
         (file.trim().trim_start_matches('*') == name).then(|| hash.to_string())
@@ -579,7 +563,7 @@ const RESTORED: &str = ".restored";
 const ROLLED_BACK: &str = "_rolled_back_to_";
 
 /// Notes in the backup folder of an install what it went from and to and which files it added.
-fn write_journal(dir: &Path, from: &str, to: &str, full: bool, added: &[String]) -> R<()> {
+pub fn write_journal(dir: &Path, from: &str, to: &str, full: bool, added: &[String]) -> R<()> {
     fs::create_dir_all(dir)?;
     fs::write(dir.join(JOURNAL), format!("from = {from}\r\nto = {to}\r\npackage = {}\r\n", if full { "full" } else { "update" }))?;
     fs::write(dir.join(ADDED), added.iter().map(|a| format!("{a}\r\n")).collect::<String>())?;
@@ -596,9 +580,13 @@ pub struct Rollback {
     pub complete: bool,
 }
 
-/// The install backups, newest first, without those already rolled back.
 fn installs(root: &Path) -> Vec<Rollback> {
-    let mut v: Vec<(std::time::SystemTime, Rollback)> = fs::read_dir(root.join(STATE).join("backup"))
+    installs_in(&root.join(STATE).join("backup"))
+}
+
+/// The install backups in `backup`, newest first, without those already rolled back.
+fn installs_in(backup: &Path) -> Vec<Rollback> {
+    let mut v: Vec<(std::time::SystemTime, Rollback)> = fs::read_dir(backup)
         .into_iter()
         .flatten()
         .flatten()
@@ -630,8 +618,13 @@ fn installs(root: &Path) -> Vec<Rollback> {
 
 /// The last install, if it is the one in place now and the version before it is known.
 pub fn last_install(root: &Path) -> Option<Rollback> {
-    let installed = installed_tag(root)?;
-    installs(root).into_iter().next().filter(|r| r.to == installed && r.from != "unknown")
+    last_in(&root.join(STATE).join("backup"), installed_tag(root).as_deref())
+}
+
+/// The newest install in `backup`, if it went to `installed` from a known version.
+pub fn last_in(backup: &Path, installed: Option<&str>) -> Option<Rollback> {
+    let installed = installed?;
+    installs_in(backup).into_iter().next().filter(|r| r.to == installed && r.from != "unknown")
 }
 
 /// Files that installs of versions newer than `tag` added.
@@ -672,7 +665,18 @@ pub fn roll_back(root: &Path, w: &Worker) -> R<String> {
         }
     }
     let r = last_install(root).ok_or("there is no install to roll back")?;
-    let keep = root.join(STATE).join("backup").join(format!("{}{ROLLED_BACK}{}", r.to, r.from));
+    restore(root, &r, is_protected, w)?;
+    for l in crate::fgfix::user_lines_into_launch(root)? {
+        w.log(format!("  moved back into bin\\launch.ps1: {l}"));
+    }
+    Ok(format!("rolled back from {} to {}", r.to, r.from))
+}
+
+/// Puts back the files the install `r` replaced and removes the files it added (except those
+/// `protected` names); the version in place now is kept in a backup of its own, and `r` is marked
+/// as used, so the next rollback goes one install further back.
+pub fn restore(root: &Path, r: &Rollback, protected: fn(&str) -> bool, w: &Worker) -> R<()> {
+    let keep = r.dir.parent().unwrap_or(&r.dir).join(format!("{}{ROLLED_BACK}{}", r.to, r.from));
     let save = |rel: &str| -> R<()> {
         let src = root.join(rel);
         if src.is_file() {
@@ -700,7 +704,7 @@ pub fn roll_back(root: &Path, w: &Worker) -> R<String> {
     }
     let mut removed = 0;
     for rel in fs::read_to_string(r.dir.join(ADDED)).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if is_protected(rel) {
+        if protected(rel) {
             continue;
         }
         let p = root.join(rel);
@@ -719,10 +723,7 @@ pub fn roll_back(root: &Path, w: &Worker) -> R<String> {
         w.warn(format!("This backup is from before VI Tools 0.4 and does not list the files {} added; they stay.", r.to));
     }
     w.log(format!("The rolled back version is kept in {}", keep.display()));
-    for l in crate::fgfix::user_lines_into_launch(root)? {
-        w.log(format!("  moved back into bin\\launch.ps1: {l}"));
-    }
-    Ok(format!("rolled back from {} to {}", r.to, r.from))
+    Ok(())
 }
 
 /// The folder game-dir.txt names, and whether the game's exe is in it.

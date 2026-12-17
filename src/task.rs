@@ -31,8 +31,14 @@ pub enum Event {
     /// The list and the host it came from (GitHub, or LarpCity's Gitea after a fallback).
     Releases(Result<(Host, Vec<Release>), String>),
     Ask(Question),
-    /// Ok(None): no NVIDIA driver.
+    /// LarpCity's larp.exe. Ok(None): no NVIDIA driver.
     Nv(Result<Option<nv::Status>, String>),
+    /// The release list of the build in that folder, and the host it came from.
+    BuildReleases(std::path::PathBuf, Result<(String, Vec<Release>), String>),
+    /// The NVIDIA profile of the build in that folder.
+    BuildNv(std::path::PathBuf, Result<Option<nv::Status>, String>),
+    /// Kerosene's release list.
+    ModReleases(Result<(String, Vec<Release>), String>),
     Fg(FgStatus),
     Mfg(crate::framegen::MfgStatus),
     Done(String, Result<String, String>),

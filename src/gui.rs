@@ -3,17 +3,19 @@
 //!
 //! The look follows Unscene and OpenMouse Desktop: neutral zinc near-black, Geist, white primary
 //! buttons, quiet outlined secondary ones and small status pills.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 
 use eframe::egui::{self, vec2, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText, Stroke};
 
+use crate::builds::{self, Build, Kind};
 use crate::dlc::{self, DlcStatus};
 use crate::fgfix::{self, FgStatus, FileState, Launch};
 use crate::framegen::{self, Gen, MfgStatus};
 use crate::gpu::{self, Adapter};
 use crate::install::{self, Gpu, Host, Release};
+use crate::mods;
 use crate::nv::{self, Change, Gsync};
 use crate::task::{Event, Level, Question, Worker};
 use crate::update;
@@ -33,7 +35,7 @@ const DANGER: Color32 = Color32::from_rgb(239, 68, 68);
 
 const SIDEBAR: f32 = 232.0;
 
-pub fn run(root: Option<PathBuf>) -> eframe::Result<()> {
+pub fn run(bases: Vec<PathBuf>) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("VI Tools")
@@ -48,7 +50,7 @@ pub fn run(root: Option<PathBuf>) -> eframe::Result<()> {
         Box::new(move |cc| {
             setup_fonts(&cc.egui_ctx);
             setup_theme(&cc.egui_ctx);
-            Ok(Box::new(App::new(cc, root)))
+            Ok(Box::new(App::new(cc, bases)))
         }),
     )
 }
@@ -271,6 +273,57 @@ fn section(ui: &mut egui::Ui, title: &str) {
     ui.label(RichText::new(title).font(semibold(14.0)).color(TEXT));
 }
 
+/// One entry of the sidebar, indented by `indent` points.
+fn nav_item(ui: &mut egui::Ui, act: &mut Vec<Action>, t: Tab, name: &str, on: bool, tone: Option<Tone>, indent: i8) {
+    let fill = if on { SUCCESS.gamma_multiply(0.12) } else { Color32::TRANSPARENT };
+    let size = if indent > 12 { 13.0 } else { 13.5 };
+    let r = Frame::new().fill(fill).corner_radius(7).inner_margin(Margin { left: indent, right: 10, top: 7, bottom: 7 }).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(name).font(medium(size)).color(if on { TEXT } else { MUTED }));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Only states that ask for something get a sign: green everywhere is noise.
+                if let Some(tone) = tone.filter(|t| matches!(t, Tone::Warn | Tone::Bad)) {
+                    ui.label(RichText::new("⚠").font(medium(13.0)).color(tone.color()));
+                }
+            });
+        });
+    });
+    let resp = ui.interact(r.response.rect, egui::Id::unique(("nav", name, indent)), egui::Sense::click());
+    if on {
+        let rect = r.response.rect;
+        ui.painter().rect_filled(egui::Rect::from_min_size(rect.left_top() + vec2(0.0, 8.0), vec2(2.0, rect.height() - 16.0)), 1, SUCCESS);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(r.response.rect, 7, SURFACE_HOVER.gamma_multiply(0.6));
+    }
+    if resp.clicked() {
+        act.push(Action::Tab(t));
+    }
+    ui.add_space(1.0);
+}
+
+fn nav_heading(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(12.0);
+    ui.label(RichText::new(text.to_uppercase()).font(medium(11.0)).color(FAINT));
+    ui.add_space(2.0);
+}
+
+/// Release notes: Markdown headings bold, the rest as plain lines.
+fn notes(ui: &mut egui::Ui, body: &str) {
+    ui.set_max_width(ui.available_width().min(720.0));
+    for l in body.lines() {
+        let t = l.trim_end();
+        if t.trim().is_empty() {
+            ui.add_space(2.0);
+        } else if let Some(h) = t.trim_start().strip_prefix('#') {
+            ui.add_space(6.0);
+            ui.label(RichText::new(h.trim_start_matches('#').trim()).font(semibold(13.5)).color(TEXT));
+        } else {
+            ui.add(egui::Label::new(RichText::new(t.replace("**", "").replace('`', "")).color(MUTED)).wrap());
+        }
+    }
+}
+
 /// Label and value rows of a card.
 fn rows(ui: &mut egui::Ui, id: &str, rows: &[(&str, String, Color32)]) {
     egui::Grid::new(id).num_columns(2).spacing([20.0, 7.0]).show(ui, |ui| {
@@ -295,11 +348,63 @@ fn level_color(l: Level) -> Color32 {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
+    /// Every build and mod in one list.
+    Library,
+    /// A build other than LarpCity, by its place in App::builds.
+    Build(usize),
+    Mods,
+    // LarpCity's pages.
     Overview,
     Releases,
     Nvidia,
     Framegen,
     Game,
+}
+
+impl Tab {
+    fn larp(self) -> bool {
+        matches!(self, Tab::Overview | Tab::Releases | Tab::Nvidia | Tab::Framegen | Tab::Game)
+    }
+}
+
+/// A build VI Tools found, with what it knows about it.
+struct BuildView {
+    b: Build,
+    installed: Option<String>,
+    /// The release list and the host it came from.
+    releases: Option<Result<(String, Arc<Vec<Release>>), String>>,
+    nv: Option<Result<Option<nv::Status>, String>>,
+    rollback: Option<install::Rollback>,
+}
+
+/// Where an installed version stands in a release list (newest first): the state to show and the
+/// release to offer, with whether that one is a pre-release.
+fn standing<'a>(installed: Option<&str>, releases: &'a Option<Result<(String, Arc<Vec<Release>>), String>>, unreachable: &str) -> (Tone, String, Option<(&'a Release, bool)>) {
+    let list = match releases {
+        None => return (Tone::Quiet, "Checking".into(), None),
+        Some(Err(_)) => return (Tone::Bad, unreachable.into(), None),
+        Some(Ok((_, l))) => l,
+    };
+    let Some(newest) = list.first() else { return (Tone::Warn, "No releases".into(), None) };
+    match installed.and_then(|i| list.iter().position(|r| builds::same_version(&r.tag_name, i))) {
+        None if installed.is_none() => (Tone::Warn, "Not installed".into(), Some((newest, newest.prerelease))),
+        // Not in the list (a release only on the mirror, say): the version numbers decide.
+        None if installed.is_some_and(|i| update::is_newer(&newest.tag_name, i)) => (Tone::Warn, format!("{} available", newest.tag_name), Some((newest, newest.prerelease))),
+        None => (Tone::Warn, "Unknown version".into(), Some((newest, newest.prerelease))),
+        Some(0) => (Tone::Good, "Up to date".into(), None),
+        Some(n) => match list[..n].iter().find(|r| !r.prerelease) {
+            Some(s) => (Tone::Warn, format!("{} available", s.tag_name), Some((s, false))),
+            None => (Tone::Quiet, format!("{} test build", newest.tag_name), Some((newest, true))),
+        },
+    }
+}
+
+/// What the confirmation dialog asks about.
+enum Ask {
+    Install(usize, String),
+    RollBack(usize),
+    /// Kerosene into these builds (places in App::builds).
+    Kerosene(Vec<usize>),
 }
 
 enum Action {
@@ -314,7 +419,13 @@ enum Action {
     Install,
     CancelInstall,
     Answer(bool),
-    Nv(Change),
+    Nv(nv::Target, Change),
+    Ask(Option<Ask>),
+    Confirmed,
+    OpenFolder(PathBuf),
+    /// Opens (Some) or closes the dialog that adds a build.
+    AddOpen(bool),
+    AddGo,
     FgApply,
     FgRevert,
     SetGen(Gen),
@@ -353,6 +464,15 @@ enum Versions<'a> {
 struct App {
     w: Worker,
     rx: Receiver<Event>,
+    /// The folders searched for builds, and what was found there.
+    bases: Vec<PathBuf>,
+    builds: Vec<BuildView>,
+    kerosene: Option<Result<(String, Arc<Vec<Release>>), String>>,
+    kerosene_at: Vec<mods::Target>,
+    ask: Option<Ask>,
+    /// The "add a build" dialog while open: the repository link and the name typed.
+    add: Option<(String, String)>,
+    /// LarpCity's folder: its pages work on it.
     root: Option<PathBuf>,
     root_input: String,
     installed: Option<String>,
@@ -410,7 +530,7 @@ enum SelfCheck {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext, root: Option<PathBuf>) -> Self {
+    fn new(cc: &eframe::CreationContext, bases: Vec<PathBuf>) -> Self {
         let (tx, rx) = channel();
         let adapters = gpu::adapters();
         let gpu = gpu::classify(&adapters);
@@ -418,12 +538,18 @@ impl App {
         let mut app = Self {
             w: Worker::new(tx, cc.egui_ctx.clone()),
             rx,
+            bases,
+            builds: Vec::new(),
+            kerosene: None,
+            kerosene_at: Vec::new(),
+            ask: None,
+            add: None,
             root: None,
             root_input: String::new(),
             installed: None,
             adapters,
             gpu,
-            tab: Tab::Overview,
+            tab: Tab::Library,
             releases: None,
             releases_err: None,
             releases_from: Host::GitHub,
@@ -458,7 +584,7 @@ impl App {
         // exe Windows would load them into VI Tools too (it imports dxgi.dll itself).
         if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) {
             if ["dxgi.dll", "winmm.dll"].iter().any(|d| dir.join(d).is_file()) {
-                app.log(Level::Error, format!("vi-tools.exe sits next to dxgi.dll or winmm.dll in {}. Move it to the Larp folder (next to bin), not into bin.", dir.display()));
+                app.log(Level::Error, format!("vi-tools.exe sits next to dxgi.dll or winmm.dll in {}. Move it to the folder that holds your builds, not into a bin folder.", dir.display()));
                 app.log_open = true;
             }
         }
@@ -466,17 +592,76 @@ impl App {
         if !cfg!(debug_assertions) || std::env::var_os("VI_TOOLS_SELF_RELEASE").is_some() {
             app.check_self(false);
         }
-        if let Some(r) = root {
-            app.open_root(r);
-        }
+        app.rescan();
         app
     }
 
-    fn open_root(&mut self, r: PathBuf) {
-        self.root_input = r.display().to_string();
-        self.root = Some(r);
+    /// Looks for builds in the base folders again and reads everything.
+    fn rescan(&mut self) {
+        let found = builds::scan(&self.bases);
+        self.root = found.iter().find(|b| b.kind == Kind::LarpCity).map(|b| b.dir.clone());
+        self.builds = found.into_iter().map(|b| BuildView { b, installed: None, releases: None, nv: None, rollback: None }).collect();
+        self.root_input = self.bases.first().map_or(String::new(), |d| d.display().to_string());
+        if matches!(self.tab, Tab::Build(_)) || (self.tab.larp() && self.root.is_none()) {
+            self.tab = Tab::Library;
+        }
         self.check_all();
         self.check_releases();
+    }
+
+    /// The build at that place in `builds`, if it is still there.
+    fn view(&self, i: usize) -> Option<&BuildView> {
+        self.builds.get(i)
+    }
+
+    fn view_at(&mut self, dir: &Path) -> Option<&mut BuildView> {
+        self.builds.iter_mut().find(|v| v.b.dir == dir)
+    }
+
+    /// The state and offer of a build: LarpCity's from its own list for the graphics card.
+    fn build_standing(&self, v: &BuildView) -> (Tone, String, Option<(Release, bool)>) {
+        if v.b.kind == Kind::LarpCity {
+            let (tone, text) = self.version_state();
+            let offer = self.offer().map(|(r, pre)| (r.clone(), pre));
+            // An update waits for a click: orange, as everywhere.
+            let tone = if offer.as_ref().is_some_and(|(_, pre)| !pre) { Tone::Warn } else { tone };
+            return (tone, text, offer);
+        }
+        let (tone, text, offer) = standing(v.installed.as_deref(), &v.releases, "Unreachable");
+        (tone, text, offer.map(|(r, pre)| (r.clone(), pre)))
+    }
+
+    fn kerosene_newest(&self) -> Option<&Release> {
+        match &self.kerosene {
+            Some(Ok((_, l))) => l.iter().find(|r| !r.prerelease && mods::asset(r).is_some()),
+            _ => None,
+        }
+    }
+
+    /// Kerosene's state in one build.
+    fn kerosene_state(&self, t: &mods::Target) -> (Tone, String) {
+        match (&t.version, self.kerosene_newest()) {
+            _ if t.blocked.is_some() && t.version.is_none() => (Tone::Quiet, "Blocked".into()),
+            (None, _) => (Tone::Quiet, "Not installed".into()),
+            (Some(v), Some(n)) if builds::same_version(v, &n.tag_name) => (Tone::Good, "Up to date".into()),
+            (Some(_), Some(n)) => (Tone::Warn, format!("{} available", n.tag_name)),
+            (Some(_), None) if matches!(self.kerosene, Some(Err(_))) => (Tone::Bad, "Unreachable".into()),
+            (Some(_), None) => (Tone::Quiet, "Checking".into()),
+        }
+    }
+
+    /// The builds with an older Kerosene, by their place in `builds`.
+    fn kerosene_outdated(&self) -> Vec<usize> {
+        let Some(n) = self.kerosene_newest() else { return Vec::new() };
+        self.kerosene_at
+            .iter()
+            .filter(|t| t.blocked.is_none() && t.version.as_ref().is_some_and(|v| !builds::same_version(v, &n.tag_name)))
+            .filter_map(|t| self.builds.iter().position(|v| v.b == t.build))
+            .collect()
+    }
+
+    fn mods_tone(&self) -> Tone {
+        if self.kerosene_outdated().is_empty() { Tone::Good } else { Tone::Warn }
     }
 
     fn has_nvidia(&self) -> bool {
@@ -485,6 +670,22 @@ impl App {
 
     /// Reads everything local again: version, game folder, NVIDIA profile, frame generation.
     fn check_all(&mut self) {
+        let nvidia = self.has_nvidia();
+        for v in &mut self.builds {
+            v.installed = v.b.installed();
+            if v.b.kind == Kind::LarpCity {
+                continue;
+            }
+            v.rollback = v.b.last_install();
+            if nvidia {
+                let (dir, t) = (v.b.dir.clone(), v.b.nv());
+                if t.exes.is_empty() {
+                    continue;
+                }
+                self.w.spawn_quiet(move |w| w.send(Event::BuildNv(dir, nv::status(&t))));
+            }
+        }
+        self.kerosene_at = mods::targets(&self.builds.iter().map(|v| v.b.clone()).collect::<Vec<_>>());
         let Some(root) = self.root.clone() else { return };
         self.installed = install::installed_tag(&root);
         self.rollback = install::last_install(&root);
@@ -497,7 +698,7 @@ impl App {
         self.dlc = dlc::status(&root);
         self.full = install::full_by_default(&root);
         if self.has_nvidia() {
-            self.w.spawn_quiet(|w| w.send(Event::Nv(nv::status())));
+            self.w.spawn_quiet(|w| w.send(Event::Nv(nv::status(&Kind::LarpCity.nv()))));
         }
         let gen = self.gen();
         let r2 = root.clone();
@@ -523,10 +724,20 @@ impl App {
         });
     }
 
+    /// Asks every project for its releases again: LarpCity's own list, the other builds and Kerosene.
     fn check_releases(&mut self) {
-        self.releases = None;
-        self.releases_err = None;
-        self.w.spawn_quiet(|w| w.send(Event::Releases(install::fetch_releases(w))));
+        if self.root.is_some() {
+            self.releases = None;
+            self.releases_err = None;
+            self.w.spawn_quiet(|w| w.send(Event::Releases(install::fetch_releases(w))));
+        }
+        for v in self.builds.iter_mut().filter(|v| v.b.kind != Kind::LarpCity) {
+            v.releases = None;
+            let (dir, src) = (v.b.dir.clone(), v.b.source());
+            self.w.spawn_quiet(move |w| w.send(Event::BuildReleases(dir, builds::fetch_releases(src, w))));
+        }
+        self.kerosene = None;
+        self.w.spawn_quiet(|w| w.send(Event::ModReleases(builds::fetch_releases(mods::source(), w))));
     }
 
     fn log(&mut self, l: Level, s: impl Into<String>) {
@@ -585,6 +796,25 @@ impl App {
                     }
                 },
                 Event::Nv(s) => self.nv = Some(s),
+                Event::BuildReleases(dir, r) => {
+                    if let Err(e) = &r {
+                        self.log(Level::Error, format!("Could not load the releases for {}: {e}", dir.display()));
+                    }
+                    if let Some(v) = self.view_at(&dir) {
+                        v.releases = Some(r.map(|(host, l)| (host, Arc::new(l))));
+                    }
+                }
+                Event::BuildNv(dir, s) => {
+                    if let Some(v) = self.view_at(&dir) {
+                        v.nv = Some(s);
+                    }
+                }
+                Event::ModReleases(r) => {
+                    if let Err(e) = &r {
+                        self.log(Level::Error, format!("Could not load {}'s releases: {e}", mods::NAME));
+                    }
+                    self.kerosene = Some(r.map(|(host, l)| (host, Arc::new(l))));
+                }
                 Event::Fg(s) => self.fg = Some(s),
                 Event::Mfg(m) => {
                     // Start from what larp uses now, until the player picks a multiplier here.
@@ -605,6 +835,9 @@ impl App {
                             self.log(Level::Error, format!("{label}: {e}"));
                             self.log_open = true;
                         }
+                    }
+                    if label == "Add build" {
+                        self.rescan();
                     }
                     self.check_all();
                     if label == "Install" && !self.game.1 && self.root.is_some() {
@@ -672,17 +905,7 @@ impl App {
     }
 
     fn nv_state(&self) -> (Tone, &'static str) {
-        if !self.has_nvidia() {
-            return (Tone::Quiet, "No NVIDIA card");
-        }
-        match &self.nv {
-            None => (Tone::Quiet, "Checking"),
-            Some(Err(_)) => (Tone::Bad, "Unreadable"),
-            Some(Ok(None)) => (Tone::Quiet, "No NVIDIA driver"),
-            Some(Ok(Some(s))) if s.heap_mb() >= Some(self.nv_mb) => (Tone::Good, "Set up"),
-            Some(Ok(Some(s))) if s.heap_ok() => (Tone::Warn, "Heap below recommended"),
-            Some(Ok(Some(_))) => (Tone::Bad, "Shader heap not set"),
-        }
+        self.nv_tone(&self.nv, true)
     }
 
     fn fg_state(&self) -> (Tone, &'static str) {
@@ -759,11 +982,46 @@ impl App {
                     let _ = q.reply.send(take_new);
                 }
             }
-            Action::Nv(c) => {
+            Action::OpenFolder(d) => {
+                let _ = std::process::Command::new("explorer.exe").arg(d).spawn();
+            }
+            Action::AddOpen(open) => self.add = open.then(Default::default),
+            Action::AddGo => {
+                let Some((link, name)) = self.add.take() else { return };
+                let dir = self.builds_dir();
+                self.busy = Some(format!("Adding {}", link.trim()));
+                self.w.spawn("Add build", move |w| builds::add(&dir, &name, &link, w));
+            }
+            Action::Ask(a) => self.ask = a,
+            Action::Confirmed => match self.ask.take() {
+                Some(Ask::Install(i, tag)) => {
+                    let Some(v) = self.view(i) else { return };
+                    let Some(Ok((_, list))) = &v.releases else { return };
+                    let (b, list) = (v.b.clone(), list.clone());
+                    self.busy = Some(format!("Installing {} {tag}", b.name()));
+                    self.w.spawn(&format!("{} install", b.name()), move |w| {
+                        let rel = list.iter().find(|r| r.tag_name == tag).ok_or("release not found")?;
+                        builds::install(&b, rel, w)
+                    });
+                }
+                Some(Ask::RollBack(i)) => {
+                    let Some(b) = self.view(i).map(|v| v.b.clone()) else { return };
+                    self.busy = Some(format!("Rolling back {}", b.name()));
+                    self.w.spawn("Roll back", move |w| builds::roll_back(&b, w));
+                }
+                Some(Ask::Kerosene(at)) => {
+                    let Some(rel) = self.kerosene_newest().cloned() else { return };
+                    let targets: Vec<mods::Target> = at.iter().filter_map(|&i| self.view(i)).filter_map(|v| self.kerosene_at.iter().find(|t| t.build == v.b).cloned()).collect();
+                    self.busy = Some(format!("Installing {} {}", mods::NAME, rel.tag_name));
+                    self.w.spawn(mods::NAME, move |w| mods::install(&rel, &targets, w));
+                }
+                None => {}
+            },
+            Action::Nv(t, c) => {
                 self.busy = Some("Writing the NVIDIA profile".into());
-                self.log(Level::Info, "Writing the NVIDIA profile (Windows may ask for administrator rights) ...");
+                self.log(Level::Info, format!("Writing the NVIDIA profile of {} (Windows may ask for administrator rights) ...", t.exes.join(" and ")));
                 self.w.spawn("NVIDIA profile", move |w| {
-                    for l in nv::apply_or_elevate(c)? {
+                    for l in nv::apply_or_elevate(c, &t)? {
                         w.log(l);
                     }
                     Ok("saved. It applies from the next game start.".into())
@@ -844,10 +1102,11 @@ impl App {
             }
             Action::UseRoot => {
                 let d = PathBuf::from(self.root_input.trim().trim_matches('"'));
-                if install::is_larp_folder(&d) {
-                    self.open_root(d);
+                if builds::scan(std::slice::from_ref(&d)).is_empty() {
+                    self.log(Level::Error, format!("No build in {} or the folders in it.", d.display()));
                 } else {
-                    self.log(Level::Error, format!("Not a Larp folder (no bin\\larp.exe): {}", d.display()));
+                    self.bases.insert(0, d);
+                    self.rescan();
                 }
             }
             Action::ToggleLog => self.log_open = !self.log_open,
@@ -883,46 +1142,53 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.version_pill(ui, act));
         });
         ui.add_space(18.0);
-        let items = [
-            (Tab::Overview, "Overview", None),
-            (Tab::Releases, "Releases", Some(self.version_state().0)),
-            (Tab::Nvidia, "NVIDIA profile", Some(self.nv_state().0)),
-            (Tab::Framegen, "Frame generation", Some(self.fg_state().0)),
-            (Tab::Game, "Game", Some(self.game_state().0)),
-        ];
-        for (t, name, tone) in items {
-            let on = self.tab == t;
-            let enabled = self.root.is_some() || t == Tab::Overview;
-            let fill = if on { SUCCESS.gamma_multiply(0.12) } else { Color32::TRANSPARENT };
-            let r = Frame::new().fill(fill).corner_radius(7).inner_margin(Margin { left: 12, right: 10, top: 8, bottom: 8 }).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(name).font(medium(13.5)).color(if on { TEXT } else if enabled { MUTED } else { FAINT }));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // Only states that ask for something get a sign: green everywhere is noise.
-                        if let Some(tone) = tone.filter(|t| matches!(t, Tone::Warn | Tone::Bad)) {
-                            ui.label(RichText::new("⚠").font(medium(13.0)).color(tone.color()));
-                        }
-                    });
-                });
+        let updates = self.builds.iter().filter(|v| self.build_standing(v).0 == Tone::Warn).count();
+        nav_item(ui, act, Tab::Library, "Library", self.tab == Tab::Library, (updates > 0).then_some(Tone::Warn), 12);
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("BUILDS").font(medium(11.0)).color(FAINT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let b = ui.add_enabled(self.busy.is_none(), ghost("+ Add").small()).on_hover_text("Add a build from a repository link");
+                if b.clicked() {
+                    act.push(Action::AddOpen(true));
+                }
             });
-            let resp = ui.interact(r.response.rect, egui::Id::unique(("nav", name)), egui::Sense::click());
-            if on {
-                let rect = r.response.rect;
-                ui.painter().rect_filled(egui::Rect::from_min_size(rect.left_top() + vec2(0.0, 8.0), vec2(2.0, rect.height() - 16.0)), 1, SUCCESS);
-            } else if resp.hovered() && enabled {
-                ui.painter().rect_filled(r.response.rect, 7, SURFACE_HOVER.gamma_multiply(0.6));
+        });
+        for (i, v) in self.builds.iter().enumerate() {
+            let tone = Some(self.build_standing(v).0);
+            if v.b.kind != Kind::LarpCity {
+                nav_item(ui, act, Tab::Build(i), v.b.name(), self.tab == Tab::Build(i), tone, 12);
+                continue;
             }
-            if resp.clicked() && enabled {
-                act.push(Action::Tab(t));
+            // LarpCity has pages of its own: shown below it while one is open.
+            let tone = if [self.nv_state().0, self.fg_state().0, self.game_state().0].iter().any(|t| matches!(t, Tone::Warn | Tone::Bad)) { Some(Tone::Warn) } else { tone };
+            nav_item(ui, act, Tab::Overview, v.b.name(), self.tab == Tab::Overview, tone, 12);
+            if self.tab.larp() {
+                for (t, name, tone) in [
+                    (Tab::Releases, "Releases", self.version_state().0),
+                    (Tab::Nvidia, "NVIDIA profile", self.nv_state().0),
+                    (Tab::Framegen, "Frame generation", self.fg_state().0),
+                    (Tab::Game, "Game", self.game_state().0),
+                ] {
+                    nav_item(ui, act, t, name, self.tab == t, Some(tone), 26);
+                }
             }
-            ui.add_space(2.0);
         }
-
+        if self.builds.is_empty() {
+            ui.label(RichText::new("None found").size(12.5).color(FAINT));
+        }
+        nav_heading(ui, "Mods");
+        nav_item(ui, act, Tab::Mods, mods::NAME, self.tab == Tab::Mods, Some(self.mods_tone()), 12);
     }
 
-    /// The bottom of the sidebar: the installed LarpCity version and its update, as OpenMouse's card.
+    /// The bottom of the sidebar: on LarpCity's pages its installed version and update, as OpenMouse's card.
     fn sidebar_card(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
+        if !self.tab.larp() {
+            if ui.add_enabled(self.busy.is_none(), ghost("Check again")).clicked() {
+                act.push(Action::CheckAll);
+            }
+            return;
+        }
         {
             Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, BORDER)).corner_radius(8).inner_margin(Margin::same(14)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -959,7 +1225,7 @@ impl App {
 
     fn overview(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
         let gpus = self.adapters.iter().map(Adapter::label).collect::<Vec<_>>().join(", ");
-        page_title(ui, "Overview", if gpus.is_empty() { "No graphics card detected" } else { &gpus });
+        page_title(ui, "LarpCity", if gpus.is_empty() { "No graphics card detected" } else { &gpus });
 
         let width = ui.available_width();
         let cols = if width > 760.0 { 2 } else { 1 };
@@ -1230,43 +1496,68 @@ impl App {
             ui.add_space(14.0);
             section(ui, "Changes");
             egui::ScrollArea::vertical().id_salt("notes").auto_shrink([false, false]).show(ui, |ui| {
-                ui.set_max_width(ui.available_width().min(720.0));
-                for l in r.body.as_deref().unwrap_or("").lines() {
-                    let t = l.trim_end();
-                    if t.trim().is_empty() {
-                        ui.add_space(2.0);
-                    } else if let Some(h) = t.trim_start().strip_prefix('#') {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(h.trim_start_matches('#').trim()).font(semibold(13.5)).color(TEXT));
-                    } else {
-                        ui.add(egui::Label::new(RichText::new(t.replace("**", "").replace('`', "")).color(MUTED)).wrap());
-                    }
-                }
+                notes(ui, r.body.as_deref().unwrap_or(""));
             });
         });
     }
 
     fn nvidia(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
         page_title(ui, "NVIDIA profile", "A bigger shader heap prevents crash 0x887A0005. Set the same way as larp.exe nv-profile.");
+        self.nv_controls(ui, act, &Build::fixed(Kind::LarpCity, self.root.clone().unwrap_or_default()), &self.nv);
+    }
+
+    /// The builds other than `kind` that run a program of the same name: the driver gives them one profile.
+    fn sharing(&self, b: &Build) -> Vec<String> {
+        let mine: Vec<String> = b.nv().exes.iter().map(|e| e.to_ascii_lowercase()).collect();
+        let mut v: Vec<String> = self.builds.iter().filter(|o| o.b.dir != b.dir && o.b.nv().exes.iter().any(|e| mine.contains(&e.to_ascii_lowercase()))).map(|o| o.b.name().to_string()).collect();
+        v.dedup();
+        v
+    }
+
+    /// The state of a build's NVIDIA profile; Kelvaroq's heap is its launcher's business.
+    fn nv_tone(&self, nv: &Option<Result<Option<nv::Status>, String>>, sets_heap: bool) -> (Tone, &'static str) {
+        if !self.has_nvidia() {
+            return (Tone::Quiet, "No NVIDIA card");
+        }
+        match nv {
+            None => (Tone::Quiet, "Checking"),
+            Some(Err(_)) => (Tone::Bad, "Unreadable"),
+            Some(Ok(None)) => (Tone::Quiet, "No NVIDIA driver"),
+            Some(Ok(Some(_))) if !sets_heap => (Tone::Good, "Read"),
+            Some(Ok(Some(s))) if s.heap_mb() >= Some(self.nv_mb) => (Tone::Good, "Set up"),
+            Some(Ok(Some(s))) if s.heap_ok() => (Tone::Warn, "Heap below recommended"),
+            Some(Ok(Some(_))) => (Tone::Bad, "Shader heap not set"),
+        }
+    }
+
+    /// The profile card, the shader heap and G-SYNC for the programs of `kind`.
+    fn nv_controls(&self, ui: &mut egui::Ui, act: &mut Vec<Action>, b: &Build, nv: &Option<Result<Option<nv::Status>, String>>) {
         if !self.has_nvidia() {
             ui.label(RichText::new("No NVIDIA card detected: nothing to set here.").color(MUTED));
             return;
         }
+        let target = b.nv();
+        if target.exes.is_empty() {
+            ui.label(RichText::new("No program (.exe) in this folder or its bin folder yet.").color(MUTED));
+            return;
+        }
+        let kind = b.kind;
+        let sets_heap = kind.sets_heap();
         let rec = self.nv_mb;
-        let status = match &self.nv {
+        let status = match nv {
             Some(Ok(Some(s))) => Some(s),
             _ => None,
         };
         let idle = self.busy.is_none() && status.is_some();
         card(ui, |ui| {
             ui.set_width(ui.available_width());
-            let (tone, state) = self.nv_state();
+            let (tone, state) = self.nv_tone(nv, sets_heap);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("larp.exe").font(semibold(16.0)).color(TEXT));
+                ui.label(RichText::new(target.exes.join(", ")).font(semibold(16.0)).color(TEXT));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| pill(ui, tone, state));
             });
             ui.add_space(6.0);
-            match (&self.nv, status) {
+            match (nv, status) {
                 (Some(Err(e)), _) => {
                     ui.colored_label(DANGER, e);
                 }
@@ -1276,41 +1567,53 @@ impl App {
                 (_, Some(s)) => {
                     let profile = match &s.profile {
                         Some(p) => (p.clone(), TEXT),
-                        None if s.ours_exists => (format!("in no profile (\"{}\" exists)", nv::PROFILE), DANGER),
-                        None => ("in no profile".to_string(), DANGER),
+                        None if s.ours_exists => (format!("in no profile (\"{}\" exists)", target.profile), DANGER),
+                        None => ("in no profile".to_string(), if sets_heap { DANGER } else { MUTED }),
                     };
                     let heap = match s.heap_mb() {
-                        Some(mb) if mb >= rec => (format!("{mb} MiB"), TEXT),
+                        Some(mb) if mb >= rec || !sets_heap => (format!("{mb} MiB"), TEXT),
                         Some(mb) if s.heap_ok() => (format!("{mb} MiB (recommended: {rec} MiB)"), WARNING),
                         Some(mb) => (format!("{mb} MiB (too small)"), DANGER),
-                        None => ("driver default, 512 MiB".to_string(), DANGER),
+                        None => ("driver default, 512 MiB".to_string(), if sets_heap { DANGER } else { MUTED }),
                     };
-                    rows(ui, "nv_rows", &[("Profile", profile.0, profile.1), ("Shader heap", heap.0, heap.1), ("G-SYNC", gsync_text(s.gsync).to_string(), TEXT)]);
+                    rows(ui, &format!("nv_rows_{}", target.exe()), &[("Profile", profile.0, profile.1), ("Shader heap", heap.0, heap.1), ("G-SYNC", gsync_text(s.gsync).to_string(), TEXT)]);
                 }
                 _ => {
                     ui.spinner();
                 }
             }
+            let shared = self.sharing(b);
+            if !shared.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("{} also runs a {}: the driver tells programs apart by file name only, so changes here apply to it too.", shared.join(" and "), target.exe())).size(12.0).color(FAINT));
+            }
         });
         ui.add_space(18.0);
         section(ui, "Shader heap");
-        ui.label(RichText::new(format!("{rec} MiB is recommended for this card (2048 MiB from 12 GB of VRAM, 1024 MiB below).")).color(MUTED));
-        let cur = status.and_then(|s| s.heap_mb()).and_then(|mb| nv::SIZES_MB.iter().position(|&x| x == mb));
-        let labels: Vec<String> = nv::SIZES_MB.iter().map(|mb| if *mb == rec { format!("{mb} MiB, recommended") } else { format!("{mb} MiB") }).collect();
-        let opts: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let rec_i = nv::SIZES_MB.iter().position(|&x| x == rec);
-        if let Some(i) = segmented_rec(ui, idle, &opts, cur, rec_i) {
-            act.push(Action::Nv(Change { heap_mb: Some(nv::SIZES_MB[i]), gsync_off: None }));
-        }
-        if cur != rec_i && status.is_some() {
-            todo_note(ui, &format!("Not set yet: click the orange {rec} MiB button."));
+        if sets_heap {
+            ui.label(RichText::new(format!("{rec} MiB is recommended for this card (2048 MiB from 12 GB of VRAM, 1024 MiB below).")).color(MUTED));
+            let cur = status.and_then(|s| s.heap_mb()).and_then(|mb| nv::SIZES_MB.iter().position(|&x| x == mb));
+            let labels: Vec<String> = nv::SIZES_MB.iter().map(|mb| if *mb == rec { format!("{mb} MiB, recommended") } else { format!("{mb} MiB") }).collect();
+            let opts: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let rec_i = nv::SIZES_MB.iter().position(|&x| x == rec);
+            if let Some(i) = segmented_rec(ui, idle, &opts, cur, rec_i) {
+                act.push(Action::Nv(target.clone(), Change { heap_mb: Some(nv::SIZES_MB[i]), gsync_off: None }));
+            }
+            if cur != rec_i && status.is_some() {
+                todo_note(ui, &format!("Not set yet: click the orange {rec} MiB button."));
+            }
+        } else {
+            ui.label(RichText::new("Kelvaroq's launcher sets the heap of its profile itself and checks it before each game (Settings, Hardware, Recommended NVIDIA profile).").color(MUTED));
         }
         ui.add_space(14.0);
-        section(ui, "G-SYNC for larp.exe");
-        ui.label(RichText::new("On leaves it to the driver's global setting. Off writes it into larp.exe's profile.").color(MUTED));
+        section(ui, &format!("G-SYNC for {}", target.exes.join(" and ")));
+        ui.label(RichText::new("On leaves it to the driver's global setting. Off writes it into the program's profile.").color(MUTED));
         let off = status.is_some_and(|s| s.gsync == Gsync::Off);
         if let Some(i) = segmented(ui, idle, &["On", "Off"], status.map(|_| usize::from(off))) {
-            act.push(Action::Nv(Change { heap_mb: None, gsync_off: Some(i == 1) }));
+            act.push(Action::Nv(target.clone(), Change { heap_mb: None, gsync_off: Some(i == 1) }));
+        }
+        if kind == Kind::Kelvaroq {
+            ui.label(RichText::new("Kelvaroq's launcher removes G-SYNC off when it writes its profile again (Apply now, Repair): then set it here again.").size(12.0).color(WARNING));
         }
         ui.add_space(16.0);
         if let Some(s) = status {
@@ -1552,13 +1855,70 @@ impl App {
         }
     }
 
-    fn no_root(&mut self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
-        page_title(ui, "Choose your Larp folder", "The folder that holds bin\\larp.exe. Next time, put vi-tools.exe in it and it opens right away.");
+    /// Where an added build goes: the folder of the builds found (E:\GTA-VI\Builds), else Builds in the first base.
+    fn builds_dir(&self) -> PathBuf {
+        let parent = self.builds.iter().filter_map(|v| v.b.dir.parent()).find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Builds")));
+        match parent.or(self.builds.first().and_then(|v| v.b.dir.parent())) {
+            Some(p) => p.to_path_buf(),
+            None => self.bases.first().map_or_else(|| PathBuf::from("Builds"), |b| b.join("Builds")),
+        }
+    }
+
+    /// The dialog behind the "+" of the sidebar: a repository link and a name.
+    fn add_dialog(&mut self, ctx: &egui::Context, act: &mut Vec<Action>) {
+        let dir = self.builds_dir();
+        let Some((link, name)) = &mut self.add else { return };
+        let frame = Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, BORDER)).corner_radius(10).inner_margin(Margin::same(22));
+        let m = egui::Modal::new(egui::Id::unique("add_build")).backdrop_color(Color32::from_black_alpha(170)).frame(frame).show(ctx, |ui| {
+            ui.set_width(500.0);
+            ui.label(RichText::new("Add a build").font(semibold(16.0)).color(TEXT));
+            ui.label(RichText::new("Paste the link of its repository on GitHub, or on a Gitea or Forgejo server. VI Tools downloads its newest release with a Windows zip and keeps it up to date like the others.").color(MUTED));
+            ui.add_space(10.0);
+            ui.label(RichText::new("Repository").font(medium(12.0)).color(MUTED));
+            let l = ui.add(egui::TextEdit::singleline(link).font(mono(12.5)).hint_text("https://github.com/owner/repo").desired_width(f32::INFINITY).margin(Margin::symmetric(10, 7)));
+            if ui.memory(|m| m.focused().is_none()) {
+                l.request_focus();
+            }
+            let parsed = builds::Source::parse(link);
+            let default = parsed.as_ref().map_or(String::new(), |s| s.repo_name().to_string());
+            ui.add_space(6.0);
+            ui.label(RichText::new("Name").font(medium(12.0)).color(MUTED));
+            ui.add(egui::TextEdit::singleline(name).font(mono(12.5)).hint_text(&default).desired_width(f32::INFINITY).margin(Margin::symmetric(10, 7)));
+            let folder = if name.trim().is_empty() { default.clone() } else { name.trim().to_string() };
+            ui.add_space(4.0);
+            match &parsed {
+                Err(e) if !link.trim().is_empty() => {
+                    ui.label(RichText::new(e).size(12.0).color(WARNING));
+                }
+                Err(_) => {}
+                Ok(s) => {
+                    ui.label(RichText::new(format!("From {} into {}", s.label(), dir.join(&folder).display())).font(mono(11.5)).color(FAINT));
+                }
+            }
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new("Only add projects you trust: their programs run with your rights. Downloads are checked against the SHA-256 the release lists; a release without one is not installed.").size(12.0).color(FAINT)).wrap());
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(parsed.is_ok() && !folder.is_empty(), primary("Add and install")).clicked() {
+                    act.push(Action::AddGo);
+                }
+                if ui.add(secondary("Cancel")).clicked() {
+                    act.push(Action::AddOpen(false));
+                }
+            });
+        });
+        if m.should_close() {
+            act.push(Action::AddOpen(false));
+        }
+    }
+
+    fn pick_base(&mut self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
+        page_title(ui, "Choose your builds folder", "The folder that holds your builds (LarpCity, Vodka, Kelvaroq, larp-more-better), or a Builds folder inside it. Next time, put vi-tools.exe in it and it opens right away.");
         card(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let w = (ui.available_width() - 190.0).max(240.0);
-                ui.add(egui::TextEdit::singleline(&mut self.root_input).font(mono(12.5)).hint_text("E:\\Games\\Larp").desired_width(w).margin(Margin::symmetric(10, 7)));
+                ui.add(egui::TextEdit::singleline(&mut self.root_input).font(mono(12.5)).hint_text("E:\\GTA-VI").desired_width(w).margin(Margin::symmetric(10, 7)));
                 if cfg!(windows) && ui.add(secondary("Browse")).clicked() {
                     act.push(Action::PickRoot);
                 }
@@ -1567,6 +1927,270 @@ impl App {
                 }
             });
         });
+    }
+
+    /// The newest version of a build's list, as text.
+    fn newest_text(&self, v: &BuildView) -> String {
+        if v.b.kind == Kind::LarpCity {
+            return self.list().first().map_or("-".into(), |r| r.tag_name.clone());
+        }
+        match &v.releases {
+            Some(Ok((_, l))) => l.first().map_or("-".into(), |r| r.tag_name.clone()),
+            _ => "-".into(),
+        }
+    }
+
+    /// The button that installs `offer` into the build at place `i`.
+    fn offer_button(&self, ui: &mut egui::Ui, act: &mut Vec<Action>, i: usize, v: &BuildView, offer: &(Release, bool)) {
+        let (r, pre) = offer;
+        let label = if v.installed.is_some() { format!("Update to {}", r.tag_name) } else { format!("Install {}", r.tag_name) };
+        let b = if *pre { secondary(label) } else { primary(label) };
+        if ui.add_enabled(self.busy.is_none(), b).clicked() {
+            act.push(if v.b.kind == Kind::LarpCity { Action::QuickInstall(r.tag_name.clone()) } else { Action::Ask(Some(Ask::Install(i, r.tag_name.clone()))) });
+        }
+    }
+
+    fn library(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
+        let folders: Vec<String> = {
+            let mut f: Vec<String> = self.builds.iter().filter_map(|v| v.b.dir.parent()).map(|p| p.display().to_string()).collect();
+            f.dedup();
+            f
+        };
+        page_title(ui, "Library", &format!("{} builds in {}. Everything is checked again at start and with Check again.", self.builds.len(), folders.join(", ")));
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Grid::new("library").num_columns(5).spacing([24.0, 14.0]).show(ui, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                for h in ["Build", "Installed", "Newest", "State", ""] {
+                    ui.label(RichText::new(h).size(12.0).color(FAINT));
+                }
+                ui.end_row();
+                for (i, v) in self.builds.iter().enumerate() {
+                    let (tone, text, offer) = self.build_standing(v);
+                    let tab = if v.b.kind == Kind::LarpCity { Tab::Overview } else { Tab::Build(i) };
+                    ui.vertical(|ui| {
+                        let name = ui.add(egui::Label::new(RichText::new(v.b.name()).font(semibold(14.5)).color(TEXT)).sense(egui::Sense::click()));
+                        if name.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            act.push(Action::Tab(tab));
+                        }
+                        ui.label(RichText::new(v.b.dir.display().to_string()).font(mono(11.0)).color(FAINT));
+                    });
+                    ui.label(RichText::new(v.installed.as_deref().unwrap_or("none")).font(mono(12.5)).color(TEXT));
+                    ui.label(RichText::new(self.newest_text(v)).font(mono(12.5)).color(MUTED));
+                    pill(ui, tone, &text);
+                    match &offer {
+                        Some(o) => self.offer_button(ui, act, i, v, o),
+                        None => {
+                            if ui.add(secondary("Open")).clicked() {
+                                act.push(Action::Tab(tab));
+                            }
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+        ui.add_space(16.0);
+        section(ui, "Mods");
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            self.kerosene_rows(ui, act);
+        });
+    }
+
+    /// Kerosene in each build, with its button, and one to update them all.
+    fn kerosene_rows(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
+        let newest = self.kerosene_newest();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(mods::NAME).font(semibold(16.0)).color(TEXT));
+            ui.label(RichText::new(format!("newest {}", newest.map_or("-", |r| r.tag_name.as_str()))).font(mono(12.0)).color(MUTED));
+        });
+        ui.add_space(6.0);
+        egui::Grid::new("kerosene").num_columns(5).spacing([24.0, 10.0]).show(ui, |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            for h in ["Build", "Mods folder", "Installed", "State", ""] {
+                ui.label(RichText::new(h).size(12.0).color(FAINT));
+            }
+            ui.end_row();
+            for t in &self.kerosene_at {
+                let Some(i) = self.builds.iter().position(|v| v.b == t.build) else { continue };
+                ui.label(RichText::new(t.build.name()).font(medium(13.5)).color(TEXT));
+                ui.label(RichText::new(t.mods.display().to_string()).font(mono(11.0)).color(FAINT));
+                ui.label(RichText::new(t.version.as_deref().unwrap_or("none")).font(mono(12.5)).color(TEXT));
+                let (tone, text) = self.kerosene_state(t);
+                pill(ui, tone, &text);
+                match (&t.blocked, newest) {
+                    (Some(why), _) => {
+                        ui.label(RichText::new("⚠ blocked").size(12.5).color(WARNING)).on_hover_text(why);
+                    }
+                    (None, Some(n)) if t.version.as_ref().is_none_or(|v| !builds::same_version(v, &n.tag_name)) => {
+                        let b = if t.version.is_some() { primary("Update") } else { secondary("Install") };
+                        if ui.add_enabled(self.busy.is_none(), b).clicked() {
+                            act.push(Action::Ask(Some(Ask::Kerosene(vec![i]))));
+                        }
+                    }
+                    _ => {
+                        ui.label("");
+                    }
+                }
+                ui.end_row();
+            }
+        });
+        let outdated = self.kerosene_outdated();
+        if !outdated.is_empty() {
+            ui.add_space(8.0);
+            if wide(ui, self.busy.is_none(), attention(format!("Update {} in all builds ({})", mods::NAME, outdated.len()))).clicked() {
+                act.push(Action::Ask(Some(Ask::Kerosene(outdated))));
+            }
+        }
+    }
+
+    fn mods_page(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
+        page_title(ui, mods::NAME, "The mod menu from github.com/ACDevkit/Kerosene, kept at one version in every build.");
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            self.kerosene_rows(ui, act);
+            if let Some(Err(e)) = &self.kerosene {
+                ui.colored_label(DANGER, format!("GitHub and git.kerosene.gg: {e}"));
+            }
+        });
+        ui.label(
+            RichText::new("Larp, Vodka and larp-more-better: the release's own install.bat puts Kerosene in place (loader, SDL3, second copies), and keeps what it replaces in Kerosene-backup. Kelvaroq: its installer does not know it, so VI Tools copies the mods folder into %LOCALAPPDATA%\\Kelvaroq\\mods, where Kelvaroq loads ViceHook.dll. Your settings, outfits and bookmarks stay: the zip has none.")
+                .size(12.0)
+                .color(FAINT),
+        );
+        if let Some(n) = self.kerosene_newest() {
+            ui.add_space(14.0);
+            section(ui, &format!("Changes in {}", n.tag_name));
+            notes(ui, n.body.as_deref().unwrap_or(""));
+        }
+    }
+
+    fn build_page(&self, ui: &mut egui::Ui, act: &mut Vec<Action>, i: usize) {
+        let Some(v) = self.view(i) else { return };
+        page_title(ui, v.b.name(), &v.b.dir.display().to_string());
+        let (tone, text, offer) = self.build_standing(v);
+        let host = match &v.releases {
+            Some(Ok((h, _))) => h.clone(),
+            _ => "-".into(),
+        };
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            Self::card_head(ui, "Version", tone, &text);
+            ui.add_space(6.0);
+            rows(ui, "build_rows", &[("Installed", v.installed.clone().unwrap_or("none".into()), TEXT), ("Newest", self.newest_text(v), TEXT), ("Releases from", host, MUTED)]);
+            if let Some(Err(e)) = &v.releases {
+                ui.colored_label(DANGER, e);
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if let Some(o) = &offer {
+                    self.offer_button(ui, act, i, v, o);
+                }
+                if let Some(r) = &v.rollback {
+                    if ui.add_enabled(self.busy.is_none(), secondary(format!("Roll back to {}", r.from))).on_hover_text(format!("Takes the install of {} back", r.to)).clicked() {
+                        act.push(Action::Ask(Some(Ask::RollBack(i))));
+                    }
+                }
+                if ui.add(ghost("Open folder")).clicked() {
+                    act.push(Action::OpenFolder(v.b.dir.clone()));
+                }
+            });
+            ui.label(RichText::new(format!("Your settings, saves, cache and mods stay. Replaced files go to {}\\backup.", builds::STATE)).size(12.0).color(FAINT));
+        });
+        ui.add_space(18.0);
+        section(ui, "NVIDIA profile");
+        self.nv_controls(ui, act, &v.b, &v.nv);
+        ui.add_space(18.0);
+        section(ui, "Releases");
+        let Some(Ok((host, list))) = &v.releases else {
+            ui.spinner();
+            return;
+        };
+        let src = v.b.source();
+        for r in list.iter().take(20) {
+            let installed = v.installed.as_ref().is_some_and(|t| builds::same_version(t, &r.tag_name));
+            let date = r.published_at.as_deref().map_or(String::new(), |d| d.get(..10).unwrap_or(d).to_string());
+            let mut head = format!("{}   {date}", r.tag_name);
+            if r.prerelease {
+                head.push_str("   pre-release");
+            }
+            if installed {
+                head.push_str("   installed");
+            }
+            egui::CollapsingHeader::new(RichText::new(head).font(medium(13.5)).color(if installed { SUCCESS } else { TEXT })).id_salt(("release", i, &r.tag_name)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let ok = v.b.asset(r).is_some();
+                    let label = if ok { format!("Install {}", r.tag_name) } else { "No Windows package".into() };
+                    if ui.add_enabled(self.busy.is_none() && ok && !installed, secondary(label)).clicked() {
+                        act.push(Action::Ask(Some(Ask::Install(i, r.tag_name.clone()))));
+                    }
+                    ui.hyperlink_to(RichText::new("Release page").color(MUTED), src.page(host, &r.tag_name));
+                });
+                notes(ui, r.body.as_deref().unwrap_or(""));
+            });
+        }
+    }
+
+    /// The question of `self.ask`, with Install and Cancel.
+    fn ask_dialog(&self, ctx: &egui::Context, act: &mut Vec<Action>) {
+        let Some(ask) = &self.ask else { return };
+        let frame = Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, BORDER)).corner_radius(10).inner_margin(Margin::same(22));
+        let m = egui::Modal::new(egui::Id::unique("ask")).backdrop_color(Color32::from_black_alpha(170)).frame(frame).show(ctx, |ui| {
+            ui.set_max_width(480.0);
+            let (title, what, note, button) = match ask {
+                Ask::Install(i, tag) => {
+                    let Some(v) = self.view(*i) else { return };
+                    let older = match &v.releases {
+                        Some(Ok((_, l))) => {
+                            let pos = |t: &str| l.iter().position(|r| builds::same_version(&r.tag_name, t));
+                            matches!((pos(tag), v.installed.as_deref().and_then(pos)), (Some(a), Some(b)) if a > b)
+                        }
+                        _ => false,
+                    };
+                    let mut note = format!("Close the game first. Your settings, saves, cache and mods stay; replaced files go to {}\\backup and Roll back takes the install back.", builds::STATE);
+                    if older {
+                        note.push_str(" This is older than the version installed now.");
+                    }
+                    (format!("Install {} {tag}?", v.b.name()), vec![v.b.dir.display().to_string()], note, "Install")
+                }
+                Ask::RollBack(i) => {
+                    let Some(v) = self.view(*i) else { return };
+                    let Some(r) = &v.rollback else { return };
+                    (
+                        format!("Roll {} back to {}?", v.b.name(), r.from),
+                        vec![v.b.dir.display().to_string()],
+                        format!("Puts back the files {} replaced and removes the files it added. Close the game first. {} is kept in {}\\backup.", r.to, r.to, builds::STATE),
+                        "Roll back",
+                    )
+                }
+                Ask::Kerosene(at) => {
+                    let tag = self.kerosene_newest().map_or("", |r| r.tag_name.as_str());
+                    let into = at.iter().filter_map(|&i| self.view(i)).filter_map(|v| self.kerosene_at.iter().find(|t| t.build == v.b)).map(|t| format!("{}: {}", t.build.name(), t.mods.display())).collect();
+                    (format!("Install {} {tag}?", mods::NAME), into, "Close the game first. Your Kerosene settings, outfits and bookmarks stay; replaced files go to Kerosene-backup next to each mods folder.".to_string(), "Install")
+                }
+            };
+            ui.label(RichText::new(title).font(semibold(16.0)).color(TEXT));
+            ui.add_space(4.0);
+            ui.label(RichText::new("into").color(MUTED));
+            for w in what {
+                ui.label(RichText::new(w).font(mono(12.5)).color(TEXT));
+            }
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new(note).size(12.0).color(FAINT)).wrap());
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if ui.add(primary(button)).clicked() {
+                    act.push(Action::Confirmed);
+                }
+                if ui.add(secondary("Cancel")).clicked() {
+                    act.push(Action::Ask(None));
+                }
+            });
+        });
+        if m.should_close() {
+            act.push(Action::Ask(None));
+        }
     }
 
     /// The bottom bar: progress or the last message, the full log when opened.
@@ -1926,8 +2550,8 @@ impl eframe::App for App {
             .frame(Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).inner_margin(Margin::symmetric(20, 10)))
             .show(ui, |ui| self.status_bar(ui, &mut act));
         egui::CentralPanel::default().frame(Frame::new().fill(BG).inner_margin(Margin { left: 30, right: 30, top: 24, bottom: 16 })).show(ui, |ui| {
-            if self.root.is_none() {
-                self.no_root(ui, &mut act);
+            if self.builds.is_empty() {
+                self.pick_base(ui, &mut act);
                 return;
             }
             if self.tab == Tab::Releases {
@@ -1939,11 +2563,20 @@ impl eframe::App for App {
                 Tab::Nvidia => self.nvidia(ui, &mut act),
                 Tab::Framegen => self.framegen(ui, &mut act),
                 Tab::Game => self.game_tab(ui, &mut act),
+                Tab::Library => self.library(ui, &mut act),
+                Tab::Build(i) => self.build_page(ui, &mut act, i),
+                Tab::Mods => self.mods_page(ui, &mut act),
                 Tab::Releases => {}
             });
         });
         self.modals(&ctx, &mut act);
         if self.question.is_none() && !self.confirm {
+            self.ask_dialog(&ctx, &mut act);
+        }
+        if self.question.is_none() && !self.confirm && self.ask.is_none() {
+            self.add_dialog(&ctx, &mut act);
+        }
+        if self.question.is_none() && !self.confirm && self.ask.is_none() && self.add.is_none() {
             self.self_update_dialog(&ctx, &mut act);
             self.about_dialog(&ctx, &mut act);
         }

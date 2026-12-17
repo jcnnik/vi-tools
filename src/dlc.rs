@@ -104,6 +104,9 @@ pub fn setup(root: &Path, w: &Worker) -> R<String> {
     }
     let d = mods_dir(root);
     let st = status(root);
+    if !st.loader && loader_path(root).is_file() {
+        return Err("bin\\xinput1_4.dll belongs to another mod (Kerosene's loader?): nothing changed".into());
+    }
     if st.loader && st.plugin {
         w.log(format!("[1/2] larp-mod-loader {VERSION} is already there."));
     } else {
