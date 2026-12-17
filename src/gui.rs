@@ -17,6 +17,7 @@ use crate::gpu::{self, Adapter};
 use crate::install::{self, Gpu, Host, Release};
 use crate::mods;
 use crate::nv::{self, Change, Gsync};
+use crate::saves::{self, Saves};
 use crate::task::{Event, Level, Question, Worker};
 use crate::update;
 
@@ -308,6 +309,17 @@ fn nav_heading(ui: &mut egui::Ui, text: &str) {
     ui.add_space(2.0);
 }
 
+/// How long ago, roughly: "5 min ago".
+fn ago(t: std::time::SystemTime) -> String {
+    match std::time::SystemTime::now().duration_since(t).map_or(0, |d| d.as_secs()) {
+        s if s < 60 => "just now".into(),
+        s if s < 3600 => format!("{} min ago", s / 60),
+        s if s < 86400 => format!("{} h ago", s / 3600),
+        s if s < 2 * 86400 => "1 day ago".into(),
+        s => format!("{} days ago", s / 86400),
+    }
+}
+
 /// Release notes: Markdown headings bold, the rest as plain lines.
 fn notes(ui: &mut egui::Ui, body: &str) {
     ui.set_max_width(ui.available_width().min(720.0));
@@ -353,6 +365,7 @@ enum Tab {
     /// A build other than LarpCity, by its place in App::builds.
     Build(usize),
     Mods,
+    Saves,
     // LarpCity's pages.
     Overview,
     Releases,
@@ -405,6 +418,10 @@ enum Ask {
     RollBack(usize),
     /// Kerosene into these builds (places in App::builds).
     Kerosene(Vec<usize>),
+    /// The saves of this build (place in App::saves) over all others.
+    Saves(usize),
+    /// The newest backup of this build's saves back.
+    Restore(usize),
 }
 
 enum Action {
@@ -469,6 +486,7 @@ struct App {
     builds: Vec<BuildView>,
     kerosene: Option<Result<(String, Arc<Vec<Release>>), String>>,
     kerosene_at: Vec<mods::Target>,
+    saves: Vec<Saves>,
     ask: Option<Ask>,
     /// The "add a build" dialog while open: the repository link and the name typed.
     add: Option<(String, String)>,
@@ -542,6 +560,7 @@ impl App {
             builds: Vec::new(),
             kerosene: None,
             kerosene_at: Vec::new(),
+            saves: Vec::new(),
             ask: None,
             add: None,
             root: None,
@@ -686,6 +705,7 @@ impl App {
             }
         }
         self.kerosene_at = mods::targets(&self.builds.iter().map(|v| v.b.clone()).collect::<Vec<_>>());
+        self.saves = saves::read(&self.builds.iter().map(|v| v.b.clone()).collect::<Vec<_>>());
         let Some(root) = self.root.clone() else { return };
         self.installed = install::installed_tag(&root);
         self.rollback = install::last_install(&root);
@@ -1015,6 +1035,18 @@ impl App {
                     self.busy = Some(format!("Installing {} {}", mods::NAME, rel.tag_name));
                     self.w.spawn(mods::NAME, move |w| mods::install(&rel, &targets, w));
                 }
+                Some(Ask::Saves(i)) => {
+                    let Some(from) = self.saves.get(i).cloned() else { return };
+                    let to = self.saves.clone();
+                    self.busy = Some("Copying saves".into());
+                    self.w.spawn("Saves", move |w| saves::sync(&from, &to, w));
+                }
+                Some(Ask::Restore(i)) => {
+                    let Some(s) = self.saves.get(i).cloned() else { return };
+                    let Some(b) = s.backups.first().cloned() else { return };
+                    self.busy = Some("Restoring saves".into());
+                    self.w.spawn("Saves", move |_| saves::restore(&s, &b));
+                }
                 None => {}
             },
             Action::Nv(t, c) => {
@@ -1179,6 +1211,9 @@ impl App {
         }
         nav_heading(ui, "Mods");
         nav_item(ui, act, Tab::Mods, mods::NAME, self.tab == Tab::Mods, Some(self.mods_tone()), 12);
+        nav_heading(ui, "Data");
+        let behind = self.saves.iter().any(|s| self.saves_state(s).0 == Tone::Warn);
+        nav_item(ui, act, Tab::Saves, "Saves", self.tab == Tab::Saves, Some(if behind { Tone::Warn } else { Tone::Good }), 12);
     }
 
     /// The bottom of the sidebar: on LarpCity's pages its installed version and update, as OpenMouse's card.
@@ -1953,7 +1988,8 @@ impl App {
     fn library(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
         let folders: Vec<String> = {
             let mut f: Vec<String> = self.builds.iter().filter_map(|v| v.b.dir.parent()).map(|p| p.display().to_string()).collect();
-            f.dedup();
+            let mut seen = std::collections::HashSet::new();
+            f.retain(|d| seen.insert(d.clone()));
             f
         };
         page_title(ui, "Library", &format!("{} builds in {}. Everything is checked again at start and with Check again.", self.builds.len(), folders.join(", ")));
@@ -2066,6 +2102,72 @@ impl App {
         }
     }
 
+    /// The place in `saves` of the build saved last.
+    fn saves_newest(&self) -> Option<usize> {
+        (0..self.saves.len()).filter(|&i| self.saves[i].newest.is_some()).max_by_key(|&i| self.saves[i].newest)
+    }
+
+    fn saves_state(&self, s: &Saves) -> (Tone, &'static str) {
+        let Some(n) = self.saves_newest().map(|i| &self.saves[i]) else { return (Tone::Quiet, "No saves") };
+        match s.newest {
+            None => (Tone::Warn, "No saves"),
+            _ if std::ptr::eq(s, n) => (Tone::Good, "Newest"),
+            t if t == n.newest && s.files == n.files => (Tone::Good, "Same"),
+            _ => (Tone::Warn, "Older"),
+        }
+    }
+
+    fn saves_page(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
+        page_title(ui, "Saves", "Every build keeps its own saves. Carry the last played one over to the others.");
+        let newest = self.saves_newest();
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Grid::new("saves").num_columns(5).spacing([24.0, 10.0]).show(ui, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                for h in ["Build", "Last saved", "Containers", "State", ""] {
+                    ui.label(RichText::new(h).size(12.0).color(FAINT));
+                }
+                ui.end_row();
+                for (i, s) in self.saves.iter().enumerate() {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(s.build.name()).font(medium(13.5)).color(TEXT));
+                        ui.label(RichText::new(s.dir.display().to_string()).font(mono(11.0)).color(FAINT));
+                    });
+                    ui.label(RichText::new(s.newest.map_or("-".into(), ago)).font(mono(12.5)).color(TEXT));
+                    ui.label(RichText::new(s.containers.to_string()).font(mono(12.5)).color(TEXT));
+                    let (tone, text) = self.saves_state(s);
+                    pill(ui, tone, text);
+                    ui.horizontal(|ui| {
+                        if s.files > 0 && ui.add_enabled(self.busy.is_none() && self.saves.len() > 1, secondary("Use everywhere")).on_hover_text("Copies these saves to every other build").clicked() {
+                            act.push(Action::Ask(Some(Ask::Saves(i))));
+                        }
+                        if let Some(b) = s.backups.first() {
+                            let when = saves::backup_time(b).map_or("-".into(), ago);
+                            if ui.add_enabled(self.busy.is_none(), ghost("Restore")).on_hover_text(format!("Puts back the saves VI Tools replaced {when}")).clicked() {
+                                act.push(Action::Ask(Some(Ask::Restore(i))));
+                            }
+                        }
+                        if ui.add(ghost("Open")).clicked() {
+                            act.push(Action::OpenFolder(if s.dir.is_dir() { s.dir.clone() } else { s.build.dir.clone() }));
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+            if let Some(n) = newest.filter(|_| self.saves.iter().any(|s| self.saves_state(s).0 == Tone::Warn)) {
+                ui.add_space(8.0);
+                if wide(ui, self.busy.is_none(), attention(format!("Copy the newest saves ({}) to all builds", self.saves[n].build.name()))).clicked() {
+                    act.push(Action::Ask(Some(Ask::Saves(n))));
+                }
+            }
+        });
+        ui.label(
+            RichText::new("Only the saves folder is copied: each build keeps its settings.ini and menu_style.ini. The saves a build had go to vi-tools-saves-<time> beside its saves folder; VI Tools keeps the last five, and Restore puts the newest back. Builds whose game is running are skipped.")
+                .size(12.0)
+                .color(FAINT),
+        );
+    }
+
     fn build_page(&self, ui: &mut egui::Ui, act: &mut Vec<Action>, i: usize) {
         let Some(v) = self.view(i) else { return };
         page_title(ui, v.b.name(), &v.b.dir.display().to_string());
@@ -2168,6 +2270,26 @@ impl App {
                     let tag = self.kerosene_newest().map_or("", |r| r.tag_name.as_str());
                     let into = at.iter().filter_map(|&i| self.view(i)).filter_map(|v| self.kerosene_at.iter().find(|t| t.build == v.b)).map(|t| format!("{}: {}", t.build.name(), t.mods.display())).collect();
                     (format!("Install {} {tag}?", mods::NAME), into, "Close the game first. Your Kerosene settings, outfits and bookmarks stay; replaced files go to Kerosene-backup next to each mods folder.".to_string(), "Install")
+                }
+                Ask::Saves(i) => {
+                    let Some(s) = self.saves.get(*i) else { return };
+                    let into = self.saves.iter().filter(|t| t.dir != s.dir).map(|t| format!("{}: {}", t.build.name(), t.dir.display())).collect();
+                    (
+                        format!("Copy {}'s saves (last saved {}) to all builds?", s.build.name(), s.newest.map_or("-".into(), ago)),
+                        into,
+                        "Close the games first. The saves each build has now go to vi-tools-saves-<time> beside its saves folder, and Restore puts them back. Settings stay.".to_string(),
+                        "Copy",
+                    )
+                }
+                Ask::Restore(i) => {
+                    let Some(s) = self.saves.get(*i) else { return };
+                    let Some(b) = s.backups.first() else { return };
+                    (
+                        format!("Restore {}'s saves from {}?", s.build.name(), saves::backup_time(b).map_or("-".into(), ago)),
+                        vec![s.dir.display().to_string()],
+                        "Close the game first. The saves there now become a backup too, so this can be undone.".to_string(),
+                        "Restore",
+                    )
                 }
             };
             ui.label(RichText::new(title).font(semibold(16.0)).color(TEXT));
@@ -2566,6 +2688,7 @@ impl eframe::App for App {
                 Tab::Library => self.library(ui, &mut act),
                 Tab::Build(i) => self.build_page(ui, &mut act, i),
                 Tab::Mods => self.mods_page(ui, &mut act),
+                Tab::Saves => self.saves_page(ui, &mut act),
                 Tab::Releases => {}
             });
         });

@@ -14,6 +14,7 @@ mod gui;
 mod install;
 mod mods;
 mod nv;
+mod saves;
 mod task;
 mod update;
 

@@ -270,6 +270,10 @@ impl Build {
     }
 
     pub fn name(&self) -> &str {
+        // VODKA-Setup.exe leaves Uninstall.exe beside vodka.exe; the portable zip has none.
+        if self.kind == Kind::Vodka && self.dir.join("Uninstall.exe").is_file() {
+            return "Vodka (Setup)";
+        }
         self.custom.as_ref().map_or(self.kind.name(), |c| c.name.as_str())
     }
 
@@ -296,7 +300,8 @@ impl Build {
         self.kind.installed(&self.dir)
     }
 
-    fn running(&self) -> Option<String> {
+    /// The program of the build that runs now, if one does.
+    pub fn running(&self) -> Option<String> {
         let progs: Vec<String> = match &self.custom {
             Some(c) => c.exes.clone(),
             None => self.kind.programs().iter().map(|p| p.to_string()).collect(),
@@ -321,7 +326,30 @@ pub fn bases(args: &[String]) -> Vec<PathBuf> {
         v.extend(d.parent().map(Path::to_path_buf));
         v.push(d);
     }
+    v.extend(vodka_setup_dir().filter(|d| d.join("vodka.exe").is_file()));
     v
+}
+
+/// Where VODKA-Setup.exe installs for this user: the folder it noted in HKCU\Software\VODKA, else its
+/// default %LOCALAPPDATA%\VODKA.
+fn vodka_setup_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+        let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (key, value) = (w("Software\\VODKA"), w("InstallDir"));
+        let mut buf = [0u16; 1024];
+        let mut len = (buf.len() * 2) as u32;
+        // SAFETY: valid NUL-terminated names; buf holds len bytes.
+        let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len) };
+        if r == 0 {
+            let s = String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]);
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        }
+    }
+    std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("VODKA"))
 }
 
 /// Every build in a base folder, its Builds folder, or one level below either; LarpCity first.

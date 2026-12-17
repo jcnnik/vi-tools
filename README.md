@@ -2,7 +2,7 @@
 
 # VI Tools
 
-VI Tools keeps several GTA VI builds side by side up to date: [LarpCity](https://github.com/larpcity/larp), [Vodka](https://github.com/skuza-oss/vodka), [Kelvaroq](https://github.com/fablinoo/kelvaroq) and [larp-more-better](https://github.com/larp-more-better/larp-more-better). It also keeps the [Kerosene](https://github.com/ACDevkit/Kerosene) mod menu at one version in all of them and sets the NVIDIA driver profile of each build. For LarpCity it also installs releases for your graphics card and sets up DLSS frame generation.
+VI Tools keeps several GTA VI builds side by side up to date: [LarpCity](https://github.com/larpcity/larp), [Vodka](https://github.com/skuza-oss/vodka), [Kelvaroq](https://github.com/fablinoo/kelvaroq) and [larp-more-better](https://github.com/larp-more-better/larp-more-better). It also keeps the [Kerosene](https://github.com/ACDevkit/Kerosene) mod menu at one version in all of them, sets the NVIDIA driver profile of each build and carries your saves from one build to the others. For LarpCity it also installs releases for your graphics card and sets up DLSS frame generation.
 
 It is a single Windows executable with nothing else to install. VI Tools is not part of any of these projects and contains no game files.
 
@@ -23,6 +23,8 @@ GTA-VI\
   vi-tools.exe
 ```
 
+Vodka installed with `VODKA-Setup.exe` is found too, in the folder the installer noted in `HKCU\Software\VODKA` (by default `%LOCALAPPDATA%\VODKA`). It shows as "Vodka (Setup)" and is updated like the portable one.
+
 ## Library, builds and mods
 
 - **Library.** One list of every build found, with the installed and the newest version, its state, and a button for the update. Below it, Kerosene in each build.
@@ -31,6 +33,7 @@ GTA-VI\
 - **NVIDIA profile per build.** Shader heap and G-SYNC for `larp.exe`, `vodka.exe`, `kelvaroq-engine.exe` and larp-more-better's `larp.exe` and `larp-znver5.exe`. The driver tells programs apart by file name only, so LarpCity and larp-more-better share one profile, which the page says. Kelvaroq's launcher sets its own heap, so VI Tools only sets G-SYNC there.
 - **Add your own builds.** The "+" next to "Builds" in the sidebar takes the link of a repository on GitHub, or on a Gitea or Forgejo server, and a name. VI Tools downloads the newest release that has a Windows zip into `Builds\<name>` and writes `.vi-tools\source.json` there, so the build is found and updated like the others, with its own NVIDIA profile for the programs in its folder and `bin` folder. Without a SHA-256 for the zip (GitHub's digest or a `SHA256SUMS.txt`) nothing is installed. Settings files (`.ini`, `.cfg`, `.env`) and the usual player folders (`data`, `cache`, `logs`, `mods`, `saves`, `screenshots`) are kept on updates. To remove such a build, delete its folder.
 - **Kerosene in every build at once.** "Update Kerosene in all builds" installs the newest release wherever Kerosene is installed, and each build has its own Install button. For LarpCity, Vodka and larp-more-better the release's own `install.bat` does the work, as Kerosene's `update.bat` does. Kerosene's installer does not know Kelvaroq, so there VI Tools copies the release's `mods` folder into `%LOCALAPPDATA%\Kelvaroq\mods` and keeps replaced files in `Kerosene-backup`. Kerosene and LarpCity's add-on loader both need `bin\xinput1_4.dll`, so VI Tools does not put one over the other.
+- **Saves.** Each build keeps its own saves in `<data>\7952987A\saves`: the `data` folder inside the build, else `%LOCALAPPDATA%\larp\data` (larp, its forks and Vodka's setup install) or `%LOCALAPPDATA%\Kelvaroq\data`. The Saves page shows when each build was last saved and marks the newest. "Copy the newest saves to all builds" carries that build's saves over to the others, and "Use everywhere" does the same from any build you pick. Only the `saves` folder is copied, so each build keeps its `settings.ini` and `menu_style.ini`. The saves a build had go to `vi-tools-saves-<time>` beside its saves folder; VI Tools keeps the last five, and "Restore" puts the newest of them back. Builds whose game is running are skipped.
 
 ## LarpCity
 
