@@ -18,7 +18,7 @@ use crate::install::{self, Gpu, Host, Release};
 use crate::mods;
 use crate::nv::{self, Change, Gsync};
 use crate::saves::{self, Saves};
-use crate::task::{Event, Level, Question, Worker};
+use crate::task::{Event, Level, Question, Worker, R};
 use crate::update;
 
 // Zinc, as in Unscene.
@@ -309,6 +309,16 @@ fn nav_heading(ui: &mut egui::Ui, text: &str) {
     ui.add_space(2.0);
 }
 
+/// One install of "Update all".
+type Job = Box<dyn FnOnce(&Worker) -> R<String> + Send>;
+
+/// VI Tools' own program and its NVIDIA profile.
+fn self_target() -> Option<(PathBuf, nv::Target)> {
+    let exe = std::env::current_exe().ok()?;
+    let name = exe.file_name()?.to_str()?.to_string();
+    Some((exe, nv::Target::new("VI Tools", &[&name])))
+}
+
 /// How long ago, roughly: "5 min ago".
 fn ago(t: std::time::SystemTime) -> String {
     match std::time::SystemTime::now().duration_since(t).map_or(0, |d| d.as_secs()) {
@@ -422,6 +432,8 @@ enum Ask {
     Saves(usize),
     /// The newest backup of this build's saves back.
     Restore(usize),
+    /// Every stable update of the builds, and Kerosene where it is behind.
+    UpdateAll,
 }
 
 enum Action {
@@ -440,6 +452,8 @@ enum Action {
     Ask(Option<Ask>),
     Confirmed,
     OpenFolder(PathBuf),
+    /// Starts a build: its name, folder and how.
+    Start(String, PathBuf, builds::Start),
     /// Opens (Some) or closes the dialog that adds a build.
     AddOpen(bool),
     AddGo,
@@ -487,6 +501,8 @@ struct App {
     kerosene: Option<Result<(String, Arc<Vec<Release>>), String>>,
     kerosene_at: Vec<mods::Target>,
     saves: Vec<Saves>,
+    /// G-SYNC in the driver profile of vi-tools.exe itself.
+    self_gsync: Option<Gsync>,
     ask: Option<Ask>,
     /// The "add a build" dialog while open: the repository link and the name typed.
     add: Option<(String, String)>,
@@ -561,6 +577,7 @@ impl App {
             kerosene: None,
             kerosene_at: Vec::new(),
             saves: Vec::new(),
+            self_gsync: None,
             ask: None,
             add: None,
             root: None,
@@ -670,6 +687,33 @@ impl App {
     }
 
     /// The builds with an older Kerosene, by their place in `builds`.
+    /// What "Update all" installs, one line each, in order: the builds with a stable update (test
+    /// builds stay a click of their own), then Kerosene.
+    fn update_all(&self) -> Vec<(String, Job)> {
+        let mut jobs: Vec<(String, Job)> = Vec::new();
+        for v in &self.builds {
+            let Some((r, false)) = self.build_standing(v).2 else { continue };
+            let line = format!("{}: {} to {}", v.b.name(), v.installed.as_deref().unwrap_or("none"), r.tag_name);
+            if v.b.kind != Kind::LarpCity {
+                let b = v.b.clone();
+                jobs.push((line, Box::new(move |w| builds::install(&b, &r, w))));
+                continue;
+            }
+            let (Some(root), Some(rs), Some(g)) = (self.root.clone(), self.releases.clone(), self.gpu) else { continue };
+            // As QuickInstall: the full package when the update one is missing, and the other way round.
+            let full = install::asset(&r, g, false).is_none() || (install::full_by_default(&root) && install::asset(&r, g, true).is_some());
+            let installed = self.installed.clone();
+            jobs.push((line, Box::new(move |w| install::install(&root, &rs, &r, g, installed.as_deref(), full, w))));
+        }
+        let outdated = self.kerosene_outdated();
+        if let (false, Some(rel)) = (outdated.is_empty(), self.kerosene_newest().cloned()) {
+            let targets: Vec<mods::Target> = outdated.iter().filter_map(|&i| self.view(i)).filter_map(|v| self.kerosene_at.iter().find(|t| t.build == v.b).cloned()).collect();
+            let names: Vec<&str> = targets.iter().map(|t| t.build.name()).collect();
+            jobs.push((format!("{} {} in {}", mods::NAME, rel.tag_name, names.join(", ")), Box::new(move |w| mods::install(&rel, &targets, w))));
+        }
+        jobs
+    }
+
     fn kerosene_outdated(&self) -> Vec<usize> {
         let Some(n) = self.kerosene_newest() else { return Vec::new() };
         self.kerosene_at
@@ -706,6 +750,11 @@ impl App {
         }
         self.kerosene_at = mods::targets(&self.builds.iter().map(|v| v.b.clone()).collect::<Vec<_>>());
         self.saves = saves::read(&self.builds.iter().map(|v| v.b.clone()).collect::<Vec<_>>());
+        if nvidia {
+            if let Some((exe, t)) = self_target() {
+                self.w.spawn_quiet(move |w| w.send(Event::BuildNv(exe, nv::status(&t))));
+            }
+        }
         let Some(root) = self.root.clone() else { return };
         self.installed = install::installed_tag(&root);
         self.rollback = install::last_install(&root);
@@ -825,7 +874,9 @@ impl App {
                     }
                 }
                 Event::BuildNv(dir, s) => {
-                    if let Some(v) = self.view_at(&dir) {
+                    if self_target().is_some_and(|(exe, _)| exe == dir) {
+                        self.self_gsync = s.ok().flatten().map(|s| s.gsync);
+                    } else                     if let Some(v) = self.view_at(&dir) {
                         v.nv = Some(s);
                     }
                 }
@@ -1002,6 +1053,10 @@ impl App {
                     let _ = q.reply.send(take_new);
                 }
             }
+            Action::Start(name, dir, s) => match s.run(&dir) {
+                Ok(()) => self.log(Level::Ok, format!("{name}: started {}", s.program().display())),
+                Err(e) => self.log(Level::Error, format!("{name}: could not start {}: {e}", s.program().display())),
+            },
             Action::OpenFolder(d) => {
                 let _ = std::process::Command::new("explorer.exe").arg(d).spawn();
             }
@@ -1035,6 +1090,30 @@ impl App {
                     self.busy = Some(format!("Installing {} {}", mods::NAME, rel.tag_name));
                     self.w.spawn(mods::NAME, move |w| mods::install(&rel, &targets, w));
                 }
+                Some(Ask::UpdateAll) => {
+                    let jobs = self.update_all();
+                    self.busy = Some("Updating everything".into());
+                    self.w.spawn("Update all", move |w| {
+                        let (mut done, mut failed) = (Vec::new(), Vec::new());
+                        for (line, job) in jobs {
+                            w.log(format!("Update all: {line}"));
+                            match job(w) {
+                                Ok(s) => {
+                                    w.log(format!("{line}: {s}"));
+                                    done.push(line);
+                                }
+                                Err(e) => {
+                                    w.log(format!("{line}: {e}"));
+                                    failed.push(line);
+                                }
+                            }
+                        }
+                        match failed.is_empty() {
+                            true => Ok(format!("{} updated", done.len())),
+                            false => Err(format!("{} updated, failed: {}", done.len(), failed.join("; ")).into()),
+                        }
+                    });
+                }
                 Some(Ask::Saves(i)) => {
                     let Some(from) = self.saves.get(i).cloned() else { return };
                     let to = self.saves.clone();
@@ -1052,11 +1131,12 @@ impl App {
             Action::Nv(t, c) => {
                 self.busy = Some("Writing the NVIDIA profile".into());
                 self.log(Level::Info, format!("Writing the NVIDIA profile of {} (Windows may ask for administrator rights) ...", t.exes.join(" and ")));
+                let when = if self_target().is_some_and(|(_, s)| s == t) { "when VI Tools starts again" } else { "from the next game start" };
                 self.w.spawn("NVIDIA profile", move |w| {
                     for l in nv::apply_or_elevate(c, &t)? {
                         w.log(l);
                     }
-                    Ok("saved. It applies from the next game start.".into())
+                    Ok(format!("saved. It applies {when}."))
                 });
             }
             Action::FgApply => {
@@ -1218,6 +1298,12 @@ impl App {
 
     /// The bottom of the sidebar: on LarpCity's pages its installed version and update, as OpenMouse's card.
     fn sidebar_card(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
+        if let (Some((_, t)), true) = (self_target(), self.self_gsync.is_some_and(|g| g != Gsync::Off)) {
+            let hover = "G-SYNC makes this window flicker. Turns it off for vi-tools.exe only, in the NVIDIA driver (Windows asks for administrator rights). Applies when VI Tools starts again.";
+            if ui.add_enabled(self.busy.is_none(), ghost("G-SYNC off for VI Tools")).on_hover_text(hover).clicked() {
+                act.push(Action::Nv(t, Change { heap_mb: None, gsync_off: Some(true) }));
+            }
+        }
         if !self.tab.larp() {
             if ui.add_enabled(self.busy.is_none(), ghost("Check again")).clicked() {
                 act.push(Action::CheckAll);
@@ -1261,6 +1347,10 @@ impl App {
     fn overview(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
         let gpus = self.adapters.iter().map(Adapter::label).collect::<Vec<_>>().join(", ");
         page_title(ui, "LarpCity", if gpus.is_empty() { "No graphics card detected" } else { &gpus });
+        if let Some(v) = self.builds.iter().find(|v| v.b.kind == Kind::LarpCity) {
+            ui.horizontal(|ui| self.start_buttons(ui, act, &v.b, false));
+            ui.add_space(12.0);
+        }
 
         let width = ui.available_width();
         let cols = if width > 760.0 { 2 } else { 1 };
@@ -1976,6 +2066,22 @@ impl App {
     }
 
     /// The button that installs `offer` into the build at place `i`.
+    /// Play and Launcher; `first`: only the first way, as "Play".
+    fn start_buttons(&self, ui: &mut egui::Ui, act: &mut Vec<Action>, b: &Build, first: bool) {
+        let starts = b.starts();
+        for (n, (label, s)) in starts.iter().enumerate().take(if first { 1 } else { starts.len() }) {
+            let label = if first && label.starts_with("Play") { "Play" } else { label };
+            let button = if n == 0 { primary(format!("\u{25B6} {label}")) } else { secondary(label) };
+            let hover = match s {
+                builds::Start::Exe(p, a) | builds::Start::Hidden(p, a) => format!("{} {}", p.display(), a.join(" ")),
+                builds::Start::Script(p) => p.display().to_string(),
+            };
+            if ui.add(button).on_hover_text(hover.trim_end().to_string()).clicked() {
+                act.push(Action::Start(b.name().to_string(), b.dir.clone(), s.clone()));
+            }
+        }
+    }
+
     fn offer_button(&self, ui: &mut egui::Ui, act: &mut Vec<Action>, i: usize, v: &BuildView, offer: &(Release, bool)) {
         let (r, pre) = offer;
         let label = if v.installed.is_some() { format!("Update to {}", r.tag_name) } else { format!("Install {}", r.tag_name) };
@@ -2014,7 +2120,9 @@ impl App {
                     ui.label(RichText::new(v.installed.as_deref().unwrap_or("none")).font(mono(12.5)).color(TEXT));
                     ui.label(RichText::new(self.newest_text(v)).font(mono(12.5)).color(MUTED));
                     pill(ui, tone, &text);
-                    match &offer {
+                    ui.horizontal(|ui| {
+                        self.start_buttons(ui, act, &v.b, true);
+                        match &offer {
                         Some(o) => self.offer_button(ui, act, i, v, o),
                         None => {
                             if ui.add(secondary("Open")).clicked() {
@@ -2022,9 +2130,17 @@ impl App {
                             }
                         }
                     }
+                    });
                     ui.end_row();
                 }
             });
+            let n = self.update_all().len();
+            if n > 0 {
+                ui.add_space(8.0);
+                if wide(ui, self.busy.is_none(), attention(format!("Update all ({n})"))).on_hover_text("Every build with an update, then Kerosene wherever it is behind").clicked() {
+                    act.push(Action::Ask(Some(Ask::UpdateAll)));
+                }
+            }
         });
         ui.add_space(16.0);
         section(ui, "Mods");
@@ -2171,6 +2287,8 @@ impl App {
     fn build_page(&self, ui: &mut egui::Ui, act: &mut Vec<Action>, i: usize) {
         let Some(v) = self.view(i) else { return };
         page_title(ui, v.b.name(), &v.b.dir.display().to_string());
+        ui.horizontal(|ui| self.start_buttons(ui, act, &v.b, false));
+        ui.add_space(12.0);
         let (tone, text, offer) = self.build_standing(v);
         let host = match &v.releases {
             Some(Ok((h, _))) => h.clone(),
@@ -2271,6 +2389,12 @@ impl App {
                     let into = at.iter().filter_map(|&i| self.view(i)).filter_map(|v| self.kerosene_at.iter().find(|t| t.build == v.b)).map(|t| format!("{}: {}", t.build.name(), t.mods.display())).collect();
                     (format!("Install {} {tag}?", mods::NAME), into, "Close the game first. Your Kerosene settings, outfits and bookmarks stay; replaced files go to Kerosene-backup next to each mods folder.".to_string(), "Install")
                 }
+                Ask::UpdateAll => (
+                    "Update everything?".to_string(),
+                    self.update_all().into_iter().map(|(l, _)| l).collect(),
+                    "Close the games first. One after the other; your settings, saves, cache and mods stay, replaced files go to each build's backup and Roll back takes an install back. Test builds are left out.".to_string(),
+                    "Update all",
+                ),
                 Ask::Saves(i) => {
                     let Some(s) = self.saves.get(*i) else { return };
                     let into = self.saves.iter().filter(|t| t.dir != s.dir).map(|t| format!("{}: {}", t.build.name(), t.dir.display())).collect();
@@ -2294,7 +2418,9 @@ impl App {
             };
             ui.label(RichText::new(title).font(semibold(16.0)).color(TEXT));
             ui.add_space(4.0);
-            ui.label(RichText::new("into").color(MUTED));
+            if !matches!(ask, Ask::UpdateAll) {
+                ui.label(RichText::new("into").color(MUTED));
+            }
             for w in what {
                 ui.label(RichText::new(w).font(mono(12.5)).color(TEXT));
             }

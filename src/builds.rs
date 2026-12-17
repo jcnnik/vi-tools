@@ -309,6 +309,24 @@ impl Build {
         progs.into_iter().find(|p| matches!(fs::OpenOptions::new().write(true).open(self.dir.join(p)), Err(e) if e.raw_os_error() == Some(32)))
     }
 
+    /// The ways to start the build, as its README describes them: its launcher, and the game straight
+    /// away with the launcher's settings. Only those whose program is there.
+    pub fn starts(&self) -> Vec<(&'static str, Start)> {
+        let exe = |p: &str, args: &[&'static str]| Start::Exe(self.dir.join(p), args.to_vec());
+        let v = match self.kind {
+            // No launcher: series-x.cmd and series-s.cmd start the game.
+            Kind::LarpCity => vec![("Play Series X", exe("series-x.cmd", &[])), ("Play Series S", exe("series-s.cmd", &[]))],
+            // --play: the launcher's Quick Play, with its settings and no window.
+            Kind::Vodka => vec![("Play", exe("vodka-launcher.exe", &["--play"])), ("Launcher", exe("vodka-launcher.exe", &[]))],
+            // shortcut: plays the first game of Kelvaroq's library; pass its path once the library holds more than one.
+            Kind::Kelvaroq => vec![("Play", Start::Hidden(self.dir.join("kelvaroq-cli.exe"), vec!["launch", "1"])), ("Launcher", exe("Kelvaroq.exe", &[]))],
+            // launch.ps1 without -Profile takes the preset saved in the launcher.
+            Kind::LarpMoreBetter => vec![("Play", Start::Script(self.dir.join("bin").join("launch.ps1"))), ("Launcher", exe("larp-launcher.exe", &[]))],
+            Kind::Custom => self.custom.iter().flat_map(|c| c.exes.last()).map(|p| (if p.to_ascii_lowercase().contains("launcher") { "Launcher" } else { "Start" }, exe(p, &[]))).collect(),
+        };
+        v.into_iter().filter(|(_, s)| s.program().is_file()).collect()
+    }
+
     fn backups(&self) -> PathBuf {
         self.dir.join(STATE).join("backup")
     }
@@ -316,6 +334,54 @@ impl Build {
     /// The last install, if it can be taken back.
     pub fn last_install(&self) -> Option<Rollback> {
         install::last_in(&self.backups(), self.installed().as_deref())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Start {
+    /// A program (or .cmd) with its arguments; console programs get a window of their own.
+    Exe(PathBuf, Vec<&'static str>),
+    /// A console program without its window.
+    Hidden(PathBuf, Vec<&'static str>),
+    /// A PowerShell script in a window that waits for a key at the end, as the builds' .cmd files do.
+    Script(PathBuf),
+}
+
+impl Start {
+    pub fn program(&self) -> &Path {
+        match self {
+            Start::Exe(p, _) | Start::Hidden(p, _) | Start::Script(p) => p,
+        }
+    }
+
+    /// Starts it in `dir` and does not wait.
+    #[cfg(windows)]
+    pub fn run(&self, dir: &Path) -> std::io::Result<()> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut c = match self {
+            Start::Exe(p, args) => {
+                let mut c = std::process::Command::new(p);
+                c.args(args);
+                c
+            }
+            Start::Hidden(p, args) => {
+                let mut c = std::process::Command::new(p);
+                c.args(args).creation_flags(CREATE_NO_WINDOW);
+                c
+            }
+            Start::Script(p) => {
+                let mut c = std::process::Command::new("cmd.exe");
+                c.raw_arg(format!("/c powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\" & pause", p.display()));
+                c
+            }
+        };
+        c.current_dir(dir).spawn().map(drop)
+    }
+
+    #[cfg(not(windows))]
+    pub fn run(&self, _: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::other("Windows only"))
     }
 }
 
@@ -617,6 +683,22 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn starts_what_is_there() {
+        let d = tmp("starts");
+        for f in ["series-x.cmd", "vodka-launcher.exe", "bin/launch.ps1"] {
+            fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            fs::write(d.join(f), "").unwrap();
+        }
+        let labels = |k| Build::fixed(k, d.clone()).starts().into_iter().map(|(l, _)| l).collect::<Vec<_>>();
+        assert_eq!(labels(Kind::LarpCity), ["Play Series X"]);
+        assert_eq!(labels(Kind::Vodka), ["Play", "Launcher"]);
+        assert_eq!(Build::fixed(Kind::Vodka, d.clone()).starts()[0].1, Start::Exe(d.join("vodka-launcher.exe"), vec!["--play"]));
+        assert_eq!(labels(Kind::LarpMoreBetter), ["Play"]);
+        assert!(labels(Kind::Kelvaroq).is_empty());
+        let _ = fs::remove_dir_all(&d);
     }
 
     fn put(root: &Path, rel: &str, text: &str) {
