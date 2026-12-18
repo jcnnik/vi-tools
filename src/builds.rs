@@ -158,7 +158,7 @@ impl Kind {
         let build = first_line(&dir.join("BUILD.txt")).unwrap_or_default().to_ascii_lowercase();
         if build.starts_with("larpcity") && dir.join("bin").join("larp.exe").is_file() {
             Some(Kind::LarpCity)
-        } else if build.starts_with("larp-more-better") {
+        } else if build.starts_with("larp-more-better") || first_line(&dir.join("bin").join("BUILD.txt")).is_some_and(|l| l.to_ascii_lowercase().starts_with("larpmorebetter")) {
             Some(Kind::LarpMoreBetter)
         } else if dir.join("vodka.exe").is_file() {
             Some(Kind::Vodka)
@@ -170,11 +170,15 @@ impl Kind {
     }
 
     /// The version in `dir`, as the build itself names it: "## 0.7.7 - ..." at the top of Vodka's
-    /// CHANGELOG.md, "# Kelvaroq 0.3.1-test.46" in RELEASE_NOTES.md, BUILD.txt for both larps.
+    /// CHANGELOG.md, "# Kelvaroq 0.3.1-test.46" in RELEASE_NOTES.md, BUILD.txt for both larps. larp-more-better's bin\version.json
+    /// comes first: from 0.7.0 on its package has no BUILD.txt beside the launcher.
     pub fn installed(self, dir: &Path) -> Option<String> {
         match self {
             Kind::LarpCity => install::installed_tag(dir),
-            Kind::LarpMoreBetter => install::parse_tag(&first_line(&dir.join("BUILD.txt"))?),
+            Kind::LarpMoreBetter => fs::read(dir.join("bin").join("version.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()?.get("version")?.as_str().map(str::to_string))
+                .or_else(|| install::parse_tag(&first_line(&dir.join("BUILD.txt"))?)),
             Kind::Vodka => fs::read_to_string(dir.join("CHANGELOG.md")).ok()?.lines().find_map(|l| l.strip_prefix("## ")?.split_whitespace().next().map(str::to_string)),
             Kind::Kelvaroq => first_line(&dir.join("RELEASE_NOTES.md"))?.split_whitespace().last().map(str::to_string),
             Kind::Custom => first_line(&dir.join(STATE).join(VERSION_FILE)).filter(|s| !s.is_empty()),
@@ -187,7 +191,8 @@ impl Kind {
         r.assets.iter().find(|a| match self {
             Kind::Vodka => a.name == "vodka-win64.zip",
             Kind::Kelvaroq => a.name.ends_with("-windows-x64.zip"),
-            Kind::LarpMoreBetter => a.name.ends_with("-universal.zip"),
+            // 0.6: larp-more-better-v0.6.3-universal.zip; 0.7: LarpMoreBetter-0.7.0-hotfix1.zip (the -dropin one only patches a 0.7.0 folder).
+            Kind::LarpMoreBetter => a.name.ends_with("-universal.zip") || (a.name.starts_with("LarpMoreBetter-") && a.name.ends_with(".zip") && !a.name.ends_with("-dropin.zip")),
             Kind::LarpCity => false,
             Kind::Custom => windows_zip(&a.name),
         })
@@ -219,6 +224,13 @@ impl Kind {
     fn owned(self) -> &'static [&'static str] {
         match self {
             Kind::Vodka => &["shader-replace/"],
+            // What older packages had and newer ones dropped: the 0.5 shader pack (0.6.3 warns that its .dxil
+            // files override the native shaders) and the 0.6 scripts, which 0.7's larp-launcher.exe replaces.
+            Kind::LarpMoreBetter => &[
+                "bin/shader-replace/", "bin/launch.ps1", "bin/launcher.ps1", "bin/configure.ps1", "bin/setup.ps1", "bin/updater.ps1", "bin/buildview.ps1", "bin/display.ps1",
+                "bin/dlssversions.ps1", "bin/gamesettings.ps1", "bin/hdrshots.ps1", "bin/saves.ps1", "bin/tracks.ps1", "configure.cmd", "high-end-pc.cmd", "launcher.cmd",
+                "ps5-pro.cmd", "series-s.cmd", "series-x.cmd", "BUILD.txt",
+            ],
             _ => &[],
         }
     }
@@ -321,6 +333,8 @@ impl Build {
             // shortcut: plays the first game of Kelvaroq's library; pass its path once the library holds more than one.
             Kind::Kelvaroq => vec![("Play", Start::Hidden(self.dir.join("kelvaroq-cli.exe"), vec!["launch", "1"])), ("Launcher", exe("Kelvaroq.exe", &[]))],
             // launch.ps1 without -Profile takes the preset saved in the launcher.
+            // 0.7 on: larp-launcher.exe --play, as its README says.
+            Kind::LarpMoreBetter if !self.dir.join("bin").join("launch.ps1").is_file() => vec![("Play", exe("larp-launcher.exe", &["--play"])), ("Launcher", exe("larp-launcher.exe", &[]))],
             Kind::LarpMoreBetter => vec![("Play", Start::Script(self.dir.join("bin").join("launch.ps1"))), ("Launcher", exe("larp-launcher.exe", &[]))],
             Kind::Custom => self.custom.iter().flat_map(|c| c.exes.last()).map(|p| (if p.to_ascii_lowercase().contains("launcher") { "Launcher" } else { "Start" }, exe(p, &[]))).collect(),
         };
@@ -645,6 +659,9 @@ fn apply(root: &Path, zip_path: &Path, kind: Kind, backup: &Path, w: &Worker) ->
 
 /// The files below root\dir, by their path below root with forward slashes.
 fn files_below(root: &Path, dir: &str) -> Vec<String> {
+    if root.join(dir).is_file() {
+        return vec![dir.to_string()];
+    }
     let mut out = Vec::new();
     let mut stack = vec![root.join(dir)];
     while let Some(d) = stack.pop() {
@@ -784,6 +801,53 @@ mod tests {
         assert_eq!(read("shader-replace/old.dxil").as_deref(), Some("old"));
         assert!(read("scripts/new.ps1").is_none());
         assert!(b.last_install().is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upgrades_larp_more_better_to_its_new_package() {
+        let root = tmp("lmb07");
+        put(&root, "BUILD.txt", "larp-more-better v0.6.3 for Windows x64\n");
+        put(&root, "bin/version.json", r#"{"version": "v0.6.3"}"#);
+        put(&root, "bin/launch.ps1", "old");
+        put(&root, "series-x.cmd", "old");
+        put(&root, "bin/shader-replace/a.dxil", "0.5 pack");
+        put(&root, "options.ini", "mine");
+        put(&root, "data/7952987A/saves/x", "save");
+        let name = "LarpMoreBetter-0.7.0-hotfix1.zip";
+        let zip_path = root.join(STATE).join(name);
+        fs::create_dir_all(zip_path.parent().unwrap()).unwrap();
+        let mut z = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+        let top = "LarpMoreBetter-0.7.0-hotfix1/";
+        for (rel, t) in [("larp-launcher.exe", "7"), ("bin/BUILD.txt", "LarpMoreBetter 0.7.0-hotfix1 for Windows x64\n"), ("bin/version.json", r#"{"version": "0.7.0-hotfix1"}"#), ("bin/shader-replace/MANIFEST.json", "{}")] {
+            z.start_file(format!("{top}{rel}"), zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(t.as_bytes()).unwrap();
+        }
+        z.finish().unwrap();
+        let digest = format!("sha256:{}", install::sha256_file(&zip_path).unwrap());
+        let url = format!("https://github.com/larp-more-better/larp-more-better/releases/download/v0.7.0-hotfix1/{name}");
+        let dropin = Asset { name: "LarpMoreBetter-0.7.0-hotfix1-dropin.zip".into(), size: 1, browser_download_url: url.clone(), digest: None };
+        let asset = Asset { name: name.into(), size: fs::metadata(&zip_path).unwrap().len(), browser_download_url: url, digest: Some(digest) };
+        let rel = Release { tag_name: "v0.7.0-hotfix1".into(), name: None, prerelease: true, draft: false, published_at: None, body: None, assets: vec![dropin, asset] };
+        assert_eq!(Kind::LarpMoreBetter.asset(&rel).map(|a| a.name.as_str()), Some(name));
+        let b = Build::fixed(Kind::LarpMoreBetter, root.clone());
+        let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
+
+        install(&b, &rel, &w).unwrap();
+        assert_eq!(b.installed().as_deref(), Some("0.7.0-hotfix1"));
+        assert_eq!(Kind::detect(&root), Some(Kind::LarpMoreBetter));
+        for gone in ["BUILD.txt", "bin/launch.ps1", "series-x.cmd", "bin/shader-replace/a.dxil"] {
+            assert!(!root.join(gone).exists(), "{gone}");
+        }
+        assert!(root.join("bin/shader-replace/MANIFEST.json").is_file());
+        assert_eq!(fs::read_to_string(root.join("options.ini")).unwrap(), "mine");
+        assert!(root.join("data/7952987A/saves/x").is_file());
+        assert_eq!(b.starts()[0].1, Start::Exe(root.join("larp-launcher.exe"), vec!["--play"]));
+
+        roll_back(&b, &w).unwrap();
+        assert_eq!(b.installed().as_deref(), Some("v0.6.3"));
+        assert_eq!(fs::read_to_string(root.join("bin/shader-replace/a.dxil")).unwrap(), "0.5 pack");
+        assert!(root.join("bin/launch.ps1").is_file() && !root.join("larp-launcher.exe").exists());
         let _ = fs::remove_dir_all(&root);
     }
 
