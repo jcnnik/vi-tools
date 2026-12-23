@@ -179,23 +179,27 @@ impl Kind {
                 .ok()
                 .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()?.get("version")?.as_str().map(str::to_string))
                 .or_else(|| install::parse_tag(&first_line(&dir.join("BUILD.txt"))?)),
-            Kind::Vodka => fs::read_to_string(dir.join("CHANGELOG.md")).ok()?.lines().find_map(|l| l.strip_prefix("## ")?.split_whitespace().next().map(str::to_string)),
+            // The launcher names release candidates ("0.9.0-rc.4"); their CHANGELOG.md says "## 0.9.0" already.
+            Kind::Vodka => crate::framegen::product_version(&dir.join("vodka-launcher.exe"))
+                .or_else(|| fs::read_to_string(dir.join("CHANGELOG.md")).ok()?.lines().find_map(|l| l.strip_prefix("## ")?.split_whitespace().next().map(str::to_string))),
             Kind::Kelvaroq => first_line(&dir.join("RELEASE_NOTES.md"))?.split_whitespace().last().map(str::to_string),
             Kind::Custom => first_line(&dir.join(STATE).join(VERSION_FILE)).filter(|s| !s.is_empty()),
         }
     }
 
     /// The release's Windows zip (LarpCity's are per graphics card: install::asset).
-    // shortcut: git.gtahub.st splits larp-more-better's zip into .zip.001 parts, so its fallback list offers no package; join the parts if GitHub goes away.
     pub fn asset(self, r: &Release) -> Option<&Asset> {
-        r.assets.iter().find(|a| match self {
-            Kind::Vodka => a.name == "vodka-win64.zip",
-            Kind::Kelvaroq => a.name.ends_with("-windows-x64.zip"),
+        let wants = |name: &str| match self {
+            Kind::Vodka => name == "vodka-win64.zip",
+            Kind::Kelvaroq => name.ends_with("-windows-x64.zip"),
             // 0.6: larp-more-better-v0.6.3-universal.zip; 0.7: LarpMoreBetter-0.7.0-hotfix1.zip (the -dropin one only patches a 0.7.0 folder).
-            Kind::LarpMoreBetter => a.name.ends_with("-universal.zip") || (a.name.starts_with("LarpMoreBetter-") && a.name.ends_with(".zip") && !a.name.ends_with("-dropin.zip")),
+            Kind::LarpMoreBetter => name.ends_with("-universal.zip") || (name.starts_with("LarpMoreBetter-") && name.ends_with(".zip") && !name.ends_with("-dropin.zip")),
             Kind::LarpCity => false,
-            Kind::Custom => windows_zip(&a.name),
-        })
+            Kind::Custom => windows_zip(name),
+        };
+        r.assets.iter().find(|a| wants(&a.name))
+            // A mirror that splits big files (git.gtahub.st): name.zip.001, .002 and so on, which install joins.
+            .or_else(|| r.assets.iter().find(|a| a.name.strip_suffix(".001").is_some_and(wants)))
     }
 
     /// Files and folders of the player: kept when they exist, whatever the zip has.
@@ -206,8 +210,8 @@ impl Kind {
                     || ["launcher-config.json", "launcher-window.json", "bindings.ini", "xinput1_4.dll"].contains(&rel)
             },
             Kind::LarpMoreBetter => |rel| {
-                ["data/", "cache", "logs/", "mods/", "screenshots/", "settings-backup/", "hdrcalibration/", "controls/", ".vi-tools/"].iter().any(|p| rel.starts_with(p))
-                    || ["game-dir.txt", "options.ini", "controls.ini", "env.ini", "launcher.ini", "bindings.ini", "user.ps1", "user.env"].contains(&rel)
+                ["data/", "cache", "logs/", "mods/", "screenshots/", "settings-backup/", "hdrcalibration/", "controls/", ".vi-tools/", "bin/dlssnr/"].iter().any(|p| rel.starts_with(p))
+                    || ["game-dir.txt", "options.ini", "controls.ini", "env.ini", "launcher.ini", "bindings.ini", "user.ps1", "user.env", "lmb.toml", "bin/xinput1_4.dll"].contains(&rel)
             },
             Kind::Kelvaroq | Kind::LarpCity => |rel| rel.starts_with(".vi-tools/") || rel.starts_with(".larp-updater/"),
             // A project VI Tools does not know: the usual folders of a player, and every settings file kept as it is.
@@ -314,11 +318,22 @@ impl Build {
 
     /// The program of the build that runs now, if one does.
     pub fn running(&self) -> Option<String> {
-        let progs: Vec<String> = match &self.custom {
+        self.programs().into_iter().find(|p| matches!(fs::OpenOptions::new().write(true).open(self.dir.join(p)), Err(e) if e.raw_os_error() == Some(32)))
+    }
+
+    /// Its program among `procs` (running_programs), without touching the files: for checks every few seconds.
+    pub fn running_in(&self, procs: &[PathBuf]) -> Option<String> {
+        self.programs().into_iter().find(|p| {
+            let want = self.dir.join(p).to_string_lossy().replace('/', "\\").to_lowercase();
+            procs.iter().any(|q| q.to_string_lossy().to_lowercase() == want)
+        })
+    }
+
+    fn programs(&self) -> Vec<String> {
+        match &self.custom {
             Some(c) => c.exes.clone(),
             None => self.kind.programs().iter().map(|p| p.to_string()).collect(),
-        };
-        progs.into_iter().find(|p| matches!(fs::OpenOptions::new().write(true).open(self.dir.join(p)), Err(e) if e.raw_os_error() == Some(32)))
+        }
     }
 
     /// The ways to start the build, as its README describes them: its launcher, and the game straight
@@ -399,6 +414,320 @@ impl Start {
     }
 }
 
+/// The full paths of the programs that run now (those whose path Windows gives).
+#[cfg(windows)]
+pub fn running_programs() -> Vec<PathBuf> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    let mut out = Vec::new();
+    // SAFETY: the snapshot and process handles are closed; the buffers are as long as stated.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snap, &mut e) != 0;
+        while more {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, e.th32ProcessID);
+            if !h.is_null() {
+                let mut buf = [0u16; 1024];
+                let mut len = buf.len() as u32;
+                if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) != 0 {
+                    out.push(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])));
+                }
+                CloseHandle(h);
+            }
+            more = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn running_programs() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// What a build's folder takes on disk, and what of it can go.
+#[derive(Clone, Debug, Default)]
+pub struct Disk {
+    pub total: u64,
+    /// The shader caches in use (cache*), without the stale ones.
+    pub cache: u64,
+    /// Install backups, newest first: the newest stays for Roll back.
+    pub backups: Vec<(PathBuf, u64)>,
+    /// Downloaded release zips, fetched again when needed.
+    pub zips: Vec<(PathBuf, u64)>,
+    /// Shader caches the installed version no longer reads.
+    pub stale: Vec<(PathBuf, u64)>,
+    /// Earlier installs in "Old installs", and the one Switch back puts back.
+    pub olds: Vec<(PathBuf, u64)>,
+    pub previous: Option<PathBuf>,
+}
+
+impl Disk {
+    /// What Clean up removes: every backup but the newest, the zips and the stale caches, and the old installs Switch back does not use.
+    pub fn removable(&self) -> Vec<(PathBuf, u64)> {
+        let olds = self.olds.iter().filter(|(p, _)| Some(p) != self.previous.as_ref());
+        self.backups.iter().skip(1).chain(&self.zips).chain(&self.stale).chain(olds).cloned().collect()
+    }
+}
+
+fn size_of(p: &Path) -> u64 {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() => fs::read_dir(p).into_iter().flatten().flatten().map(|e| size_of(&e.path())).sum(),
+        Ok(m) => m.len(),
+        Err(_) => 0,
+    }
+}
+
+pub fn disk(b: &Build) -> Disk {
+    let mut d = Disk { total: size_of(&b.dir), ..Default::default() };
+    let name = format!("{} ", b.dir.file_name().unwrap_or_default().to_string_lossy());
+    let olds = b.dir.parent().map(|p| p.join(OLD_INSTALLS)).unwrap_or_default();
+    d.olds = fs::read_dir(olds).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&name)).map(|e| (e.path(), size_of(&e.path()))).collect();
+    d.previous = previous(b).map(|(p, _)| p);
+    for state in [STATE, install::STATE].map(|s| b.dir.join(s)) {
+        d.backups.extend(install::backups_by_age(&state.join("backup")).into_iter().map(|p| (size_of(&p), p)).map(|(s, p)| (p, s)));
+        for e in fs::read_dir(&state).into_iter().flatten().flatten() {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if e.path().is_file() && [".zip", ".7z", ".001", ".002", ".003"].iter().any(|x| n.ends_with(x)) {
+                d.zips.push((e.path(), size_of(&e.path())));
+            }
+        }
+    }
+    // larp-more-better names its cache by shader epoch: cache-w5-experimental (0.5), cache-v06 (0.6),
+    // then bin\version.json's cache_epoch. Its README says to delete the older ones.
+    let epoch = fs::read(b.dir.join("bin").join("version.json")).ok().and_then(|j| serde_json::from_slice::<serde_json::Value>(&j).ok()?.get("cache_epoch")?.as_str().map(str::to_string));
+    for e in fs::read_dir(&b.dir).into_iter().flatten().flatten().filter(|e| e.path().is_dir()) {
+        let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+        if !n.starts_with("cache") {
+            continue;
+        }
+        let stale = b.kind == Kind::LarpMoreBetter && (n.starts_with("cache-w5") || (n == "cache-v06" && epoch.as_deref().is_some_and(|x| !x.starts_with("v06"))));
+        let s = size_of(&e.path());
+        if stale {
+            d.stale.push((e.path(), s));
+        } else {
+            d.cache += s;
+        }
+    }
+    d
+}
+
+/// Removes what Disk::removable lists.
+pub fn clean(b: &Build, d: &Disk) -> R<String> {
+    if let Some(p) = b.running() {
+        return Err(format!("{p} is running: close it first").into());
+    }
+    let (mut n, mut freed) = (0, 0);
+    for (p, s) in d.removable() {
+        // Only what lies in the build's folder or its old installs.
+        if !p.starts_with(&b.dir) && !b.dir.parent().is_some_and(|d| p.starts_with(d.join(OLD_INSTALLS))) {
+            continue;
+        }
+        let r = if p.is_dir() { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
+        if r.is_ok() {
+            n += 1;
+            freed += s;
+        }
+    }
+    Ok(format!("{}: {n} removed, {} freed", b.name(), size_text(freed)))
+}
+
+pub fn size_text(b: u64) -> String {
+    match b {
+        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
+        b if b >= 1 << 20 => format!("{} MB", b >> 20),
+        b => format!("{} KB", b >> 10),
+    }
+}
+
+/// What Uninstall takes away: the build's folder first, then what else belongs to it alone.
+pub struct Leftovers {
+    /// Into the Recycle Bin.
+    pub files: Vec<PathBuf>,
+    /// Registry keys below HKEY_CURRENT_USER that VODKA-Setup.exe wrote.
+    pub keys: Vec<String>,
+}
+
+/// Whether `p` is `dir` or lies in it, as Windows compares paths.
+pub fn within(p: &Path, dir: &Path) -> bool {
+    let l = |p: &Path| PathBuf::from(p.to_string_lossy().replace('/', "\\").to_lowercase());
+    l(p).starts_with(l(dir))
+}
+
+/// The folders a build keeps outside its own, as (environment variable, name), without those one of `others` uses too.
+fn user_data(kind: Kind, others: &[Kind]) -> Vec<(&'static str, &'static str)> {
+    let mut v: Vec<(&str, &str)> = match kind {
+        _ if others.contains(&kind) => vec![],
+        Kind::Kelvaroq => vec![("LOCALAPPDATA", "Kelvaroq"), ("APPDATA", "Kelvaroq")],
+        Kind::Vodka => vec![("LOCALAPPDATA", "app.skuza.vodka")],
+        Kind::LarpMoreBetter => vec![("LOCALAPPDATA", "larp-epoch3-frontier")],
+        _ => vec![],
+    };
+    // larp and all its forks share this one; a build added by link may be a fork too.
+    if !matches!(kind, Kind::Kelvaroq | Kind::Custom) && others.iter().all(|k| *k == Kind::Kelvaroq) {
+        v.push(("LOCALAPPDATA", "larp"));
+    }
+    v
+}
+
+/// What uninstalling `b` removes, with `all` the builds VI Tools found: nothing another one still needs.
+pub fn leftovers(b: &Build, all: &[Build]) -> R<Leftovers> {
+    // Absolute: SHFileOperationW deletes a relative path for good.
+    let dir = std::path::absolute(&b.dir)?;
+    let others: Vec<&Build> = all.iter().filter(|o| o.dir != b.dir).collect();
+    let mut files = vec![dir.clone()];
+    if let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().map(|n| n.to_string_lossy().into_owned())) {
+        // "Larp 2 v1" is an old install of a build in "Larp 2", not of the one in "Larp".
+        let longer: Vec<String> = others.iter().filter_map(|o| o.dir.file_name()).map(|n| format!("{} ", n.to_string_lossy())).filter(|n| n.len() > name.len() + 1).collect();
+        for e in fs::read_dir(parent.join(OLD_INSTALLS)).into_iter().flatten().flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with(&format!("{name} ")) && !longer.iter().any(|l| n.starts_with(l)) {
+                files.push(e.path());
+            }
+        }
+        // A fresh install that was cut off.
+        files.push(parent.join(format!("{name}.new")));
+    }
+    let kinds: Vec<Kind> = others.iter().map(|o| o.kind).collect();
+    files.extend(user_data(b.kind, &kinds).into_iter().filter_map(|(var, name)| Some(PathBuf::from(std::env::var_os(var)?).join(name))));
+    files.extend(install::links_into(&dir));
+    files.retain(|p| p.exists());
+    for o in others {
+        let o = std::path::absolute(&o.dir)?;
+        if let Some(f) = files.iter().find(|f| within(&o, f)) {
+            return Err(format!("another build is in {}: {}. Move it out first", f.display(), o.display()).into());
+        }
+    }
+    Ok(Leftovers { files, keys: setup_keys(&dir) })
+}
+
+/// Moves the build and its leftovers into the Recycle Bin. Nothing is touched while something in them
+/// runs or when the game itself is in one of the folders.
+pub fn uninstall(b: &Build, l: &Leftovers) -> R<String> {
+    if let Some(p) = b.running() {
+        return Err(format!("{p} is running: close it first").into());
+    }
+    if let Some(p) = running_programs().iter().find(|p| l.files.iter().any(|f| within(p, f))) {
+        return Err(format!("{} is running: close it first", p.display()).into());
+    }
+    for f in &l.files {
+        if let Some(g) = files_below(f, "").iter().find(|r| r.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(install::GAME_EXE))) {
+            return Err(format!("the game itself is in {}: move it out first", f.join(g).display()).into());
+        }
+    }
+    let (dir, rest) = l.files.split_first().ok_or("nothing to remove")?;
+    recycle(dir)?;
+    let mut failed: Vec<String> = rest.iter().filter(|p| p.exists()).filter_map(|p| recycle(p).err()).map(|e| e.to_string()).collect();
+    failed.extend(l.keys.iter().filter(|k| !delete_key(k)).map(|k| format!("could not delete HKCU\\{k}")));
+    if let Some(p) = dir.parent() {
+        // Only when empty: remove_dir takes nothing else.
+        let _ = fs::remove_dir(p.join(OLD_INSTALLS));
+    }
+    if !failed.is_empty() {
+        return Err(format!("{} is in the Recycle Bin, but not everything it left: {}", b.name(), failed.join("; ")).into());
+    }
+    Ok(format!("{} uninstalled, its files are in the Recycle Bin", b.name()))
+}
+
+const UNINSTALL_KEYS: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+
+/// The keys VODKA-Setup.exe left for the install in `dir`: its own, and the entry in Windows' list of apps.
+#[cfg(windows)]
+fn setup_keys(dir: &Path) -> Vec<String> {
+    use windows_sys::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY_CURRENT_USER, KEY_READ};
+    let uninstaller = dir.join("Uninstall.exe");
+    if !uninstaller.is_file() {
+        return Vec::new();
+    }
+    let mut keys = Vec::new();
+    let path: Vec<u16> = UNINSTALL_KEYS.encode_utf16().chain([0]).collect();
+    // SAFETY: NUL-terminated name, buffers as long as stated, the key is closed.
+    unsafe {
+        let mut h = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut h) == 0 {
+            for i in 0.. {
+                let mut buf = [0u16; 256];
+                let mut len = buf.len() as u32;
+                if RegEnumKeyExW(h, i, buf.as_mut_ptr(), &mut len, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
+                    break;
+                }
+                keys.push(format!("{UNINSTALL_KEYS}\\{}", String::from_utf16_lossy(&buf[..len as usize])));
+            }
+            RegCloseKey(h);
+        }
+    }
+    let want = uninstaller.to_string_lossy().to_lowercase();
+    keys.retain(|k| reg_string(k, "UninstallString").is_some_and(|s| s.to_lowercase().contains(&want)));
+    if reg_string(VODKA_KEY, "InstallDir").is_some_and(|d| within(Path::new(&d), dir)) {
+        keys.push(VODKA_KEY.into());
+    }
+    keys
+}
+
+#[cfg(not(windows))]
+fn setup_keys(_: &Path) -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(windows)]
+fn delete_key(key: &str) -> bool {
+    use windows_sys::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
+    let k: Vec<u16> = key.encode_utf16().chain([0]).collect();
+    // SAFETY: valid NUL-terminated name. An empty one would clear all of HKCU.
+    !key.is_empty() && unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, k.as_ptr()) } == 0
+}
+
+#[cfg(not(windows))]
+fn delete_key(_: &str) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn recycle(p: &Path) -> R<()> {
+    use windows_sys::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW};
+    // pFrom: a list of NUL-terminated paths, ended by a second NUL.
+    let from: Vec<u16> = p.as_os_str().to_string_lossy().encode_utf16().chain([0, 0]).collect();
+    let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.as_ptr();
+    // WANTNUKEWARNING: Windows asks before it deletes for good what the Recycle Bin cannot hold.
+    op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_WANTNUKEWARNING) as u16;
+    // SAFETY: op is filled as SHFileOperationW wants it; from outlives the call.
+    let r = unsafe { SHFileOperationW(&mut op) };
+    if r != 0 || op.fAnyOperationsAborted != 0 || p.exists() {
+        return Err(format!("could not move {} to the Recycle Bin (code {r})", p.display()).into());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn recycle(_: &Path) -> R<()> {
+    Err("Windows only".into())
+}
+
+/// "GTA VI (<build>).lnk" on the desktop, starting the build as its first Play does.
+pub fn shortcut(b: &Build) -> R<String> {
+    let (_, s) = b.starts().into_iter().next().ok_or("nothing to start in this build")?;
+    let (target, args, minimized) = match &s {
+        Start::Exe(p, a) => (p.clone(), a.join(" "), false),
+        // The console only waits for the game: minimized.
+        Start::Hidden(p, a) => (p.clone(), a.join(" "), true),
+        Start::Script(p) => (PathBuf::from(std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into())), format!("/c powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\" & pause", p.display()), false),
+    };
+    // The icon of the build's launcher, else of what it starts.
+    let icon = b.starts().iter().find(|(l, _)| *l == "Launcher").map_or(s.program().to_path_buf(), |(_, l)| l.program().to_path_buf());
+    let file = install::known_folder(true)?.join(format!("GTA VI ({}).lnk", b.name()));
+    install::make_link(&file, &target, &args, &b.dir, &icon, &format!("Start GTA VI with {}", b.name()), minimized)?;
+    Ok(format!("made {}", file.display()))
+}
+
 /// The folders where VI Tools looks for builds: the given ones, its own folder and the one above.
 pub fn bases(args: &[String]) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = args.iter().map(PathBuf::from).filter(|p| p.is_dir()).collect();
@@ -410,26 +739,31 @@ pub fn bases(args: &[String]) -> Vec<PathBuf> {
     v
 }
 
+/// What VODKA-Setup.exe notes below HKCU: InstallDir.
+const VODKA_KEY: &str = "Software\\VODKA";
+
 /// Where VODKA-Setup.exe installs for this user: the folder it noted in HKCU\Software\VODKA, else its
 /// default %LOCALAPPDATA%\VODKA.
 fn vodka_setup_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
-        let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        let (key, value) = (w("Software\\VODKA"), w("InstallDir"));
-        let mut buf = [0u16; 1024];
-        let mut len = (buf.len() * 2) as u32;
-        // SAFETY: valid NUL-terminated names; buf holds len bytes.
-        let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len) };
-        if r == 0 {
-            let s = String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]);
-            if !s.is_empty() {
-                return Some(PathBuf::from(s));
-            }
-        }
-    }
-    std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("VODKA"))
+    reg_string(VODKA_KEY, "InstallDir").map(PathBuf::from).or_else(|| std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("VODKA")))
+}
+
+/// A text value below HKEY_CURRENT_USER, if it is there and not empty.
+#[cfg(windows)]
+fn reg_string(key: &str, value: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, value) = (w(key), w(value));
+    let mut buf = [0u16; 1024];
+    let mut len = (buf.len() * 2) as u32;
+    // SAFETY: valid NUL-terminated names; buf holds len bytes.
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len) };
+    (r == 0).then(|| String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)])).filter(|s| !s.is_empty())
+}
+
+#[cfg(not(windows))]
+fn reg_string(_: &str, _: &str) -> Option<String> {
+    None
 }
 
 /// Every build in a base folder, its Builds folder, or one level below either; LarpCity first.
@@ -540,6 +874,48 @@ pub fn download(src: Source, r: &Release, a: &Asset, dest: &Path, w: &Worker) ->
     install::fetch(&a.browser_download_url, dest, Some(&sha), a.size, &a.name, w)
 }
 
+/// The release's Windows zip, downloaded into the build's .vi-tools folder.
+fn fetch_zip(b: &Build, rel: &Release, w: &Worker) -> R<PathBuf> {
+    let a = b.asset(rel).ok_or("this release has no Windows package")?;
+    let state = b.dir.join(STATE);
+    fs::create_dir_all(&state)?;
+    let name = a.name.strip_suffix(".001").unwrap_or(&a.name);
+    let zip_path = state.join(name);
+    if name == a.name {
+        download(b.source(), rel, a, &zip_path, w)?;
+    } else {
+        download_parts(b.source(), rel, name, &zip_path, w)?;
+    }
+    Ok(zip_path)
+}
+
+/// A zip the mirror split into name.001, .002 and so on: each part checked as download checks it, then
+/// joined, and the whole checked against the SHA-256 the release lists for the zip.
+fn download_parts(src: Source, r: &Release, name: &str, dest: &Path, w: &Worker) -> R<()> {
+    let sums = r.assets.iter().find(|s| s.name.ends_with("SHA256SUMS.txt") && src.owns(&s.browser_download_url)).ok_or("the release has no SHA256SUMS.txt: not installed")?;
+    let sums = agent().get(&sums.browser_download_url).set("User-Agent", UA).call()?.into_string()?;
+    let want = install::sum_for(&sums, name).ok_or(format!("no SHA-256 published for {name}: not installed"))?.to_lowercase();
+    if dest.is_file() && install::sha256_file(dest)? == want {
+        w.log(format!("{name}: already downloaded."));
+        return Ok(());
+    }
+    let mut parts: Vec<&Asset> = r.assets.iter().filter(|a| a.name.strip_prefix(name).and_then(|s| s.strip_prefix('.')).is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))).collect();
+    parts.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut out = File::create(dest)?;
+    for p in parts {
+        let part = dest.with_file_name(&p.name);
+        download(src.clone(), r, p, &part, w)?;
+        std::io::copy(&mut File::open(&part)?, &mut out)?;
+        fs::remove_file(&part)?;
+    }
+    drop(out);
+    if install::sha256_file(dest)? != want {
+        let _ = fs::remove_file(dest);
+        return Err(format!("{name}: the joined parts do not match its SHA-256: not installed").into());
+    }
+    Ok(())
+}
+
 /// The one folder every entry of a zip is in ("Kelvaroq-0.3.1-test.46/"), or "" when they are not.
 fn common_top(names: &[String]) -> String {
     let top = |n: &String| n.split_once('/').map(|(t, _)| format!("{t}/"));
@@ -555,11 +931,8 @@ pub fn install(b: &Build, rel: &Release, w: &Worker) -> R<String> {
     if let Some(p) = b.running() {
         return Err(format!("{p} is running: close it first").into());
     }
-    let a = b.asset(rel).ok_or("this release has no Windows package")?;
+    let zip_path = fetch_zip(b, rel, w)?;
     let state = b.dir.join(STATE);
-    fs::create_dir_all(&state)?;
-    let zip_path = state.join(&a.name);
-    download(b.source(), rel, a, &zip_path, w)?;
 
     let from = b.installed().unwrap_or("unknown".into());
     let mut backup = b.backups().join(format!("{from}_to_{}", rel.tag_name));
@@ -569,12 +942,13 @@ pub fn install(b: &Build, rel: &Release, w: &Worker) -> R<String> {
         }
         backup = b.backups().join(format!("{from}_to_{}_{n}", rel.tag_name));
     }
-    w.log(format!("Unpacking {} into {} ...", a.name, b.dir.display()));
+    w.log(format!("Unpacking {} into {} ...", zip_path.file_name().unwrap_or_default().to_string_lossy(), b.dir.display()));
     let s = apply(&b.dir, &zip_path, b.kind, &backup, w)?;
     fs::write(state.join(VERSION_FILE), &rel.tag_name)?;
     // The journal names versions as installed() reads them, which a rollback compares with.
     let to = b.installed().unwrap_or(rel.tag_name.clone());
     install::write_journal(&backup, &from, &to, true, &s.added)?;
+    install::prune_backups(&b.backups());
 
     // Keep only the zip just installed.
     for e in fs::read_dir(&state)?.flatten() {
@@ -688,6 +1062,116 @@ pub fn roll_back(b: &Build, w: &Worker) -> R<String> {
         fs::write(b.dir.join(STATE).join(VERSION_FILE), &r.from)?;
     }
     Ok(format!("{} rolled back from {} to {}", b.name(), r.to, r.from))
+}
+
+/// Where a fresh install puts the folder it replaced, beside the builds.
+pub const OLD_INSTALLS: &str = "Old installs";
+/// In a build's .vi-tools: the folder of the install it replaced, then that install's version.
+const PREVIOUS: &str = "previous.txt";
+
+/// The install a fresh install replaced, if its folder is still there: its folder and version.
+pub fn previous(b: &Build) -> Option<(PathBuf, String)> {
+    let t = fs::read_to_string(b.dir.join(STATE).join(PREVIOUS)).ok()?;
+    let mut l = t.lines();
+    let dir = PathBuf::from(l.next()?.trim());
+    let version = l.next().unwrap_or("").trim().to_string();
+    dir.is_dir().then_some((dir, version))
+}
+
+/// The release in a new folder, as larp-more-better asks for 0.7: the zip unpacked into <dir>.new, the
+/// player's files copied over (what protected() keeps), the shader caches moved over. Then the old
+/// folder goes to "Old installs" and the new one takes its name, so its path stays the same.
+pub fn install_fresh(b: &Build, rel: &Release, w: &Worker) -> R<String> {
+    if let Some(p) = b.running() {
+        return Err(format!("{p} is running: close it first").into());
+    }
+    let zip_path = fetch_zip(b, rel, w)?;
+    let from = b.installed().unwrap_or("unknown".into());
+    let new = b.dir.with_file_name(format!("{}.new", b.dir.file_name().unwrap_or_default().to_string_lossy()));
+    if new.exists() {
+        fs::remove_dir_all(&new)?;
+    }
+    fs::create_dir_all(&new)?;
+    w.log(format!("Unpacking {} into {} ...", zip_path.file_name().unwrap_or_default().to_string_lossy(), new.display()));
+    let unpacked = apply(&new, &zip_path, b.kind, &new.join(STATE).join("unused"), w).and_then(|_| {
+        // The player's files: settings, saves, mods. Caches are moved below, not copied.
+        let protected = b.kind.protected();
+        let mut n = 0;
+        for rel in files_below(&b.dir, "") {
+            if protected(&rel) && !rel.starts_with("cache") && !rel.starts_with(".vi-tools/") {
+                let dst = new.join(&rel);
+                fs::create_dir_all(dst.parent().unwrap())?;
+                fs::copy(b.dir.join(&rel), dst)?;
+                n += 1;
+            }
+        }
+        Ok(n)
+    });
+    let kept = match unpacked {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&new);
+            return Err(e);
+        }
+    };
+    let caches = move_caches(&b.dir, &new)?;
+    let old = unique(&b.dir.parent().unwrap_or(&b.dir).join(OLD_INSTALLS).join(format!("{} {from}", b.dir.file_name().unwrap_or_default().to_string_lossy())));
+    if let Err(e) = swap(&b.dir, &new, &old) {
+        let _ = move_caches(&new, &b.dir);
+        let _ = fs::remove_dir_all(&new);
+        return Err(format!("could not swap the folders ({e}); {} is as before", b.dir.display()).into());
+    }
+    fs::create_dir_all(b.dir.join(STATE))?;
+    fs::write(b.dir.join(STATE).join(VERSION_FILE), &rel.tag_name)?;
+    fs::write(b.dir.join(STATE).join(PREVIOUS), format!("{}\n{from}\n", old.display()))?;
+    w.ok(format!("{} {} installed in a fresh folder: {kept} of your files copied, {caches} shader cache(s) moved. {from} is in {}.", b.name(), rel.tag_name, old.display()));
+    Ok(format!("{} {} installed fresh", b.name(), rel.tag_name))
+}
+
+/// Puts the install a fresh install replaced back, and keeps the current one in "Old installs".
+pub fn switch_back(b: &Build) -> R<String> {
+    if let Some(p) = b.running() {
+        return Err(format!("{p} is running: close it first").into());
+    }
+    let (prev, version) = previous(b).ok_or("there is no earlier install to switch back to")?;
+    let now = b.installed().unwrap_or("unknown".into());
+    move_caches(&b.dir, &prev)?;
+    let old = unique(&prev.with_file_name(format!("{} {now}", b.dir.file_name().unwrap_or_default().to_string_lossy())));
+    if let Err(e) = swap(&b.dir, &prev, &old) {
+        let _ = move_caches(&prev, &b.dir);
+        return Err(format!("could not swap the folders: {e}").into());
+    }
+    fs::create_dir_all(b.dir.join(STATE))?;
+    fs::write(b.dir.join(STATE).join(PREVIOUS), format!("{}\n{now}\n", old.display()))?;
+    Ok(format!("{} is back at {version}; {now} is in {}", b.name(), old.display()))
+}
+
+/// Renames `cur` to `old` and `next` to `cur`; puts `cur` back if the second step fails.
+fn swap(cur: &Path, next: &Path, old: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(old.parent().unwrap_or(old))?;
+    fs::rename(cur, old)?;
+    if let Err(e) = fs::rename(next, cur) {
+        let _ = fs::rename(old, cur);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Moves the cache* folders of `from` into `to` (a rename: same drive, instant). Returns how many.
+fn move_caches(from: &Path, to: &Path) -> R<usize> {
+    let mut n = 0;
+    for e in fs::read_dir(from)?.flatten() {
+        if e.path().is_dir() && e.file_name().to_string_lossy().to_ascii_lowercase().starts_with("cache") && !to.join(e.file_name()).exists() {
+            fs::rename(e.path(), to.join(e.file_name()))?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// `p`, or `p (2)`, `p (3)` and so on: the first that does not exist.
+fn unique(p: &Path) -> PathBuf {
+    (1..).map(|n| if n == 1 { p.to_path_buf() } else { p.with_file_name(format!("{} ({n})", p.file_name().unwrap_or_default().to_string_lossy())) }).find(|p| !p.exists()).unwrap()
 }
 
 #[cfg(test)]
@@ -849,6 +1333,156 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("bin/shader-replace/a.dxil")).unwrap(), "0.5 pack");
         assert!(root.join("bin/launch.ps1").is_file() && !root.join("larp-launcher.exe").exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn installs_fresh_and_switches_back() {
+        let builds = tmp("fresh");
+        let root = builds.join("larp-more-better");
+        put(&root, "BUILD.txt", "larp-more-better v0.6.3 for Windows x64\n");
+        put(&root, "bin/version.json", r#"{"version": "v0.6.3"}"#);
+        put(&root, "bin/launch.ps1", "old");
+        put(&root, "options.ini", "mine");
+        put(&root, "data/7952987A/saves/x", "save");
+        put(&root, "cache-v06/shaders.data", "cache");
+        let name = "LarpMoreBetter-0.7.0-hotfix1.zip";
+        let zip_path = root.join(STATE).join(name);
+        fs::create_dir_all(zip_path.parent().unwrap()).unwrap();
+        let mut z = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+        for (rel, t) in [("larp-launcher.exe", "7"), ("bin/BUILD.txt", "LarpMoreBetter 0.7.0-hotfix1 for Windows x64\n"), ("bin/version.json", r#"{"version": "0.7.0-hotfix1", "cache_epoch": "v070-a"}"#)] {
+            z.start_file(format!("LarpMoreBetter-0.7.0-hotfix1/{rel}"), zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(t.as_bytes()).unwrap();
+        }
+        z.finish().unwrap();
+        let digest = format!("sha256:{}", install::sha256_file(&zip_path).unwrap());
+        let url = format!("https://github.com/larp-more-better/larp-more-better/releases/download/v0.7.0-hotfix1/{name}");
+        let asset = Asset { name: name.into(), size: fs::metadata(&zip_path).unwrap().len(), browser_download_url: url, digest: Some(digest) };
+        let rel = Release { tag_name: "v0.7.0-hotfix1".into(), name: None, prerelease: true, draft: false, published_at: None, body: None, assets: vec![asset] };
+        let b = Build::fixed(Kind::LarpMoreBetter, root.clone());
+        let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
+        let read = |rel: &str| fs::read_to_string(root.join(rel)).ok();
+
+        install_fresh(&b, &rel, &w).unwrap();
+        let old = builds.join(OLD_INSTALLS).join("larp-more-better v0.6.3");
+        assert_eq!(b.installed().as_deref(), Some("0.7.0-hotfix1"));
+        assert_eq!((read("options.ini").as_deref(), read("data/7952987A/saves/x").as_deref()), (Some("mine"), Some("save")));
+        assert!(read("bin/launch.ps1").is_none() && read("BUILD.txt").is_none());
+        assert_eq!(read("cache-v06/shaders.data").as_deref(), Some("cache"));
+        assert!(old.join("bin/launch.ps1").is_file() && old.join("data/7952987A/saves/x").is_file() && !old.join("cache-v06").exists());
+        assert_eq!(previous(&b), Some((old.clone(), "v0.6.3".to_string())));
+        assert!(!builds.join("larp-more-better.new").exists());
+        // The old install is what Switch back uses: Clean up leaves it.
+        let d = disk(&b);
+        assert_eq!(d.olds.len(), 1);
+        assert!(d.removable().iter().all(|(p, _)| *p != old));
+
+        switch_back(&b).unwrap();
+        assert_eq!(b.installed().as_deref(), Some("v0.6.3"));
+        assert!(read("bin/launch.ps1").is_some() && read("cache-v06/shaders.data").is_some());
+        let newer = builds.join(OLD_INSTALLS).join("larp-more-better 0.7.0-hotfix1");
+        assert_eq!(previous(&b).map(|p| p.0), Some(newer.clone()));
+        assert!(newer.join("larp-launcher.exe").is_file());
+        let _ = fs::remove_dir_all(&builds);
+    }
+
+    #[test]
+    fn picks_split_zips_and_cleans_up() {
+        let part = |n: &str| Asset { name: n.into(), size: 1, browser_download_url: String::new(), digest: None };
+        let rel = Release { tag_name: "v0.6.3".into(), name: None, prerelease: false, draft: false, published_at: None, body: None, assets: vec![part("larp-more-better-v0.6.3-SHA256SUMS.txt"), part("larp-more-better-v0.6.3-universal.zip.002"), part("larp-more-better-v0.6.3-universal.zip.001")] };
+        assert_eq!(Kind::LarpMoreBetter.asset(&rel).map(|a| a.name.as_str()), Some("larp-more-better-v0.6.3-universal.zip.001"));
+
+        let root = tmp("disk");
+        put(&root, "bin/version.json", r#"{"version": "0.7.0", "cache_epoch": "v070-a"}"#);
+        put(&root, "cache-v06/shaders.data", "old cache");
+        put(&root, "cache-w5-experimental/x", "older");
+        put(&root, "cache-v070-a/shaders.data", "in use");
+        put(&root, ".vi-tools/LarpMoreBetter-0.7.0.zip", "zip");
+        for (n, name) in ["a_to_b", "b_to_c", "c_to_d", "d_to_e"].iter().enumerate() {
+            put(&root, &format!(".vi-tools/backup/{name}/f"), "x");
+            std::thread::sleep(std::time::Duration::from_millis(20 * (n as u64 + 1)));
+        }
+        install::prune_backups(&root.join(".vi-tools/backup"));
+        let b = Build::fixed(Kind::LarpMoreBetter, root.clone());
+        let d = disk(&b);
+        assert_eq!(d.backups.len(), install::KEEP_BACKUPS);
+        assert_eq!(d.backups[0].0.file_name().unwrap(), "d_to_e");
+        assert_eq!(d.stale.len(), 2);
+        assert_eq!(d.cache, 6);
+        assert_eq!(d.zips.len(), 1);
+        clean(&b, &d).unwrap();
+        assert!(!root.join("cache-v06").exists() && !root.join(".vi-tools/LarpMoreBetter-0.7.0.zip").exists());
+        assert!(root.join("cache-v070-a/shaders.data").is_file() && root.join(".vi-tools/backup/d_to_e").is_dir());
+        assert_eq!(disk(&b).backups.len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lists_only_what_no_other_build_uses() {
+        let d = tmp("leftovers");
+        for f in ["Larp/bin/larp.exe", "Larp 2/bin/larp.exe", "Larp.new/x", "Old installs/Larp v1/x", "Old installs/Larp 2 v1/x"] {
+            put(&d, f, "");
+        }
+        let (a, b) = (Build::fixed(Kind::LarpCity, d.join("Larp")), Build::fixed(Kind::LarpCity, d.join("Larp 2")));
+        let l = leftovers(&a, &[a.clone(), b.clone()]).unwrap();
+        assert_eq!(l.files, [d.join("Larp"), d.join("Old installs").join("Larp v1"), d.join("Larp.new")]);
+        assert!(l.keys.is_empty());
+        // A build inside the folder, or the game: nothing is touched.
+        let inner = Build::fixed(Kind::Vodka, d.join("Larp").join("Vodka"));
+        assert!(leftovers(&a, &[a.clone(), inner]).is_err());
+        put(&d, "Larp/game/game_scarlett_master.exe", "");
+        assert!(uninstall(&a, &l).is_err_and(|e| e.to_string().contains("the game itself")));
+        assert!(d.join("Larp/bin/larp.exe").is_file() && d.join("Larp.new/x").is_file());
+
+        assert!(user_data(Kind::Kelvaroq, &[Kind::Kelvaroq]).is_empty());
+        assert_eq!(user_data(Kind::Kelvaroq, &[Kind::Vodka]).len(), 2);
+        assert_eq!(user_data(Kind::Vodka, &[Kind::LarpCity]), [("LOCALAPPDATA", "app.skuza.vodka")]);
+        assert_eq!(user_data(Kind::LarpCity, &[Kind::Kelvaroq]), [("LOCALAPPDATA", "larp")]);
+        assert!(user_data(Kind::LarpCity, &[Kind::Custom]).is_empty());
+        assert!(within(Path::new("E:/b/LARP/x"), Path::new("E:\\B\\Larp")) && !within(Path::new("E:\\b\\Larp2"), Path::new("E:\\b\\Larp")));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Live: puts a small folder and a shortcut into the Recycle Bin.
+    #[test]
+    #[ignore]
+    fn live_uninstall() {
+        let d = tmp("uninstall");
+        put(&d, "Mine/.vi-tools/source.json", r#"{"name":"vi-tools-live-test","repo":"https://github.com/a/b"}"#);
+        put(&d, "Mine/start.exe", "");
+        put(&d, "Old installs/Mine v1/x", "");
+        put(&d, "Other/keep", "");
+        let b = Build::open(&d.join("Mine")).unwrap();
+        shortcut(&b).unwrap();
+        let link = install::known_folder(true).unwrap().join("GTA VI (vi-tools-live-test).lnk");
+        assert!(link.is_file());
+        let l = leftovers(&b, &[b.clone()]).unwrap();
+        assert_eq!(l.files, [d.join("Mine"), d.join("Old installs").join("Mine v1"), link.clone()]);
+        println!("{}", uninstall(&b, &l).unwrap());
+        assert!(!link.exists() && !d.join("Mine").exists() && !d.join("Old installs").exists() && d.join("Other/keep").is_file());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sees_running_programs() {
+        let me = std::env::current_exe().unwrap();
+        assert!(running_programs().iter().any(|p| p.to_string_lossy().eq_ignore_ascii_case(&me.to_string_lossy())));
+    }
+
+    /// Live: v0.7.0-hotfix1 from git.gtahub.st, which splits it into three parts (about 150 MB).
+    #[test]
+    #[ignore]
+    fn live_split_download() {
+        let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
+        let src = Source::of(&[("git.gtahub.st", "larp-more-better/larp-more-better")]);
+        let (_, list) = fetch_releases(src.clone(), &w).unwrap();
+        let rel = list.iter().find(|r| r.tag_name == "v0.7.0-hotfix1").unwrap();
+        assert!(Kind::LarpMoreBetter.asset(rel).unwrap().name.ends_with(".zip.001"));
+        let d = tmp("split");
+        let dest = d.join("LarpMoreBetter-0.7.0-hotfix1.zip");
+        download_parts(src, rel, "LarpMoreBetter-0.7.0-hotfix1.zip", &dest, &w).unwrap();
+        assert_eq!(install::sha256_file(&dest).unwrap(), "9f7e4acd98824b3509f5a2f9ef48fe5703b1fe744cef5d02dfc8dd1ee4d85133");
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

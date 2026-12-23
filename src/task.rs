@@ -37,6 +37,8 @@ pub enum Event {
     BuildReleases(std::path::PathBuf, Result<(String, Vec<Release>), String>),
     /// The NVIDIA profile of the build in that folder.
     BuildNv(std::path::PathBuf, Result<Option<nv::Status>, String>),
+    /// What the build in that folder takes on disk.
+    BuildDisk(std::path::PathBuf, crate::builds::Disk),
     /// Kerosene's release list.
     ModReleases(Result<(String, Vec<Release>), String>),
     Fg(FgStatus),

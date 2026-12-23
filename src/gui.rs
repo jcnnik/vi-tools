@@ -309,6 +309,21 @@ fn nav_heading(ui: &mut egui::Ui, text: &str) {
     ui.add_space(2.0);
 }
 
+/// A long path in a table: cut to fit, the whole of it on hover.
+fn path_label(ui: &mut egui::Ui, p: &Path) {
+    let t = p.display().to_string();
+    ui.scope(|ui| {
+        ui.set_max_width(240.0);
+        ui.add(egui::Label::new(RichText::new(&t).font(mono(11.0)).color(FAINT)).truncate()).on_hover_text(&t);
+    });
+}
+
+fn running_badge(ui: &mut egui::Ui, running: &Option<String>) {
+    if let Some(p) = running {
+        ui.label(RichText::new(format!("\u{25CF} Running")).size(11.5).color(SUCCESS)).on_hover_text(p);
+    }
+}
+
 /// One install of "Update all".
 type Job = Box<dyn FnOnce(&Worker) -> R<String> + Send>;
 
@@ -398,6 +413,11 @@ struct BuildView {
     releases: Option<Result<(String, Arc<Vec<Release>>), String>>,
     nv: Option<Result<Option<nv::Status>, String>>,
     rollback: Option<install::Rollback>,
+    /// Its program that runs now, if one does (checked every few seconds).
+    running: Option<String>,
+    disk: Option<builds::Disk>,
+    /// The install a fresh install replaced: its folder and version.
+    previous: Option<(PathBuf, String)>,
 }
 
 /// Where an installed version stands in a release list (newest first): the state to show and the
@@ -434,6 +454,12 @@ enum Ask {
     Restore(usize),
     /// Every stable update of the builds, and Kerosene where it is behind.
     UpdateAll,
+    /// What Disk::removable lists for this build.
+    Clean(usize),
+    /// A build and what it left elsewhere, into the Recycle Bin.
+    Uninstall(builds::Build, builds::Leftovers),
+    /// Back to the install a fresh install replaced.
+    SwitchBack(usize),
 }
 
 enum Action {
@@ -454,6 +480,12 @@ enum Action {
     OpenFolder(PathBuf),
     /// Starts a build: its name, folder and how.
     Start(String, PathBuf, builds::Start),
+    /// A desktop shortcut for a build other than LarpCity (which has Shortcut).
+    BuildShortcut(usize),
+    /// Collects what Uninstall takes away and asks.
+    AskUninstall(usize),
+    /// Install into a fresh folder (larp-more-better).
+    SetFresh(bool),
     /// Opens (Some) or closes the dialog that adds a build.
     AddOpen(bool),
     AddGo,
@@ -503,6 +535,12 @@ struct App {
     saves: Vec<Saves>,
     /// G-SYNC in the driver profile of vi-tools.exe itself.
     self_gsync: Option<Gsync>,
+    /// When the running programs and the releases were last checked, and how many updates were last announced.
+    ticked: std::time::Instant,
+    releases_checked: std::time::Instant,
+    announced: usize,
+    /// The Install dialog's "fresh folder" box.
+    fresh: bool,
     ask: Option<Ask>,
     /// The "add a build" dialog while open: the repository link and the name typed.
     add: Option<(String, String)>,
@@ -578,6 +616,10 @@ impl App {
             kerosene_at: Vec::new(),
             saves: Vec::new(),
             self_gsync: None,
+            ticked: std::time::Instant::now(),
+            releases_checked: std::time::Instant::now(),
+            announced: 0,
+            fresh: false,
             ask: None,
             add: None,
             root: None,
@@ -636,7 +678,7 @@ impl App {
     fn rescan(&mut self) {
         let found = builds::scan(&self.bases);
         self.root = found.iter().find(|b| b.kind == Kind::LarpCity).map(|b| b.dir.clone());
-        self.builds = found.into_iter().map(|b| BuildView { b, installed: None, releases: None, nv: None, rollback: None }).collect();
+        self.builds = found.into_iter().map(|b| BuildView { b, installed: None, releases: None, nv: None, rollback: None, running: None, disk: None, previous: None }).collect();
         self.root_input = self.bases.first().map_or(String::new(), |d| d.display().to_string());
         if matches!(self.tab, Tab::Build(_)) || (self.tab.larp() && self.root.is_none()) {
             self.tab = Tab::Library;
@@ -687,6 +729,11 @@ impl App {
     }
 
     /// The builds with an older Kerosene, by their place in `builds`.
+    /// Builds with an update waiting, and Kerosene where it is behind.
+    fn update_count(&self) -> usize {
+        self.builds.iter().filter(|v| self.build_standing(v).0 == Tone::Warn).count() + self.kerosene_outdated().len()
+    }
+
     /// What "Update all" installs, one line each, in order: the builds with a stable update (test
     /// builds stay a click of their own), then Kerosene.
     fn update_all(&self) -> Vec<(String, Job)> {
@@ -736,6 +783,9 @@ impl App {
         let nvidia = self.has_nvidia();
         for v in &mut self.builds {
             v.installed = v.b.installed();
+            v.previous = builds::previous(&v.b);
+            let (dir, b) = (v.b.dir.clone(), v.b.clone());
+            self.w.spawn_quiet(move |w| w.send(Event::BuildDisk(dir, builds::disk(&b))));
             if v.b.kind == Kind::LarpCity {
                 continue;
             }
@@ -873,6 +923,11 @@ impl App {
                         v.releases = Some(r.map(|(host, l)| (host, Arc::new(l))));
                     }
                 }
+                Event::BuildDisk(dir, d) => {
+                    if let Some(v) = self.view_at(&dir) {
+                        v.disk = Some(d);
+                    }
+                }
                 Event::BuildNv(dir, s) => {
                     if self_target().is_some_and(|(exe, _)| exe == dir) {
                         self.self_gsync = s.ok().flatten().map(|s| s.gsync);
@@ -907,7 +962,7 @@ impl App {
                             self.log_open = true;
                         }
                     }
-                    if label == "Add build" {
+                    if label == "Add build" || label == "Uninstall" {
                         self.rescan();
                     }
                     self.check_all();
@@ -1057,6 +1112,21 @@ impl App {
                 Ok(()) => self.log(Level::Ok, format!("{name}: started {}", s.program().display())),
                 Err(e) => self.log(Level::Error, format!("{name}: could not start {}: {e}", s.program().display())),
             },
+            Action::BuildShortcut(i) => {
+                let Some(b) = self.view(i).map(|v| v.b.clone()) else { return };
+                self.w.spawn("Shortcut", move |_| builds::shortcut(&b));
+            }
+            Action::AskUninstall(i) => {
+                let Some(b) = self.view(i).map(|v| v.b.clone()) else { return };
+                let all: Vec<Build> = self.builds.iter().map(|v| v.b.clone()).collect();
+                match builds::leftovers(&b, &all) {
+                    Ok(l) => self.ask = Some(Ask::Uninstall(b, l)),
+                    Err(e) => {
+                        self.log(Level::Error, format!("Uninstall: {e}"));
+                        self.log_open = true;
+                    }
+                }
+            }
             Action::OpenFolder(d) => {
                 let _ = std::process::Command::new("explorer.exe").arg(d).spawn();
             }
@@ -1067,16 +1137,25 @@ impl App {
                 self.busy = Some(format!("Adding {}", link.trim()));
                 self.w.spawn("Add build", move |w| builds::add(&dir, &name, &link, w));
             }
-            Action::Ask(a) => self.ask = a,
+            Action::Ask(a) => {
+                if let Some(Ask::Install(i, tag)) = &a {
+                    // larp-more-better wants a new folder when its minor version changes (0.6 to 0.7).
+                    let minor = |v: &str| v.trim_start_matches('v').split('.').take(2).collect::<Vec<_>>().join(".");
+                    self.fresh = self.view(*i).is_some_and(|v| v.b.kind == Kind::LarpMoreBetter && v.installed.as_deref().is_some_and(|x| minor(x) != minor(tag)));
+                }
+                self.ask = a;
+            }
+            Action::SetFresh(f) => self.fresh = f,
             Action::Confirmed => match self.ask.take() {
                 Some(Ask::Install(i, tag)) => {
                     let Some(v) = self.view(i) else { return };
                     let Some(Ok((_, list))) = &v.releases else { return };
                     let (b, list) = (v.b.clone(), list.clone());
+                    let fresh = self.fresh && b.kind == Kind::LarpMoreBetter;
                     self.busy = Some(format!("Installing {} {tag}", b.name()));
                     self.w.spawn(&format!("{} install", b.name()), move |w| {
                         let rel = list.iter().find(|r| r.tag_name == tag).ok_or("release not found")?;
-                        builds::install(&b, rel, w)
+                        if fresh { builds::install_fresh(&b, rel, w) } else { builds::install(&b, rel, w) }
                     });
                 }
                 Some(Ask::RollBack(i)) => {
@@ -1089,6 +1168,20 @@ impl App {
                     let targets: Vec<mods::Target> = at.iter().filter_map(|&i| self.view(i)).filter_map(|v| self.kerosene_at.iter().find(|t| t.build == v.b).cloned()).collect();
                     self.busy = Some(format!("Installing {} {}", mods::NAME, rel.tag_name));
                     self.w.spawn(mods::NAME, move |w| mods::install(&rel, &targets, w));
+                }
+                Some(Ask::Clean(i)) => {
+                    let Some((b, Some(d))) = self.view(i).map(|v| (v.b.clone(), v.disk.clone())) else { return };
+                    self.busy = Some(format!("Cleaning up {}", b.name()));
+                    self.w.spawn("Clean up", move |_| builds::clean(&b, &d));
+                }
+                Some(Ask::SwitchBack(i)) => {
+                    let Some(b) = self.view(i).map(|v| v.b.clone()) else { return };
+                    self.busy = Some(format!("Switching {} back", b.name()));
+                    self.w.spawn("Switch back", move |_| builds::switch_back(&b));
+                }
+                Some(Ask::Uninstall(b, l)) => {
+                    self.busy = Some(format!("Uninstalling {}", b.name()));
+                    self.w.spawn("Uninstall", move |_| builds::uninstall(&b, &l));
                 }
                 Some(Ask::UpdateAll) => {
                     let jobs = self.update_all();
@@ -1347,8 +1440,15 @@ impl App {
     fn overview(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
         let gpus = self.adapters.iter().map(Adapter::label).collect::<Vec<_>>().join(", ");
         page_title(ui, "LarpCity", if gpus.is_empty() { "No graphics card detected" } else { &gpus });
-        if let Some(v) = self.builds.iter().find(|v| v.b.kind == Kind::LarpCity) {
-            ui.horizontal(|ui| self.start_buttons(ui, act, &v.b, false));
+        if let Some((i, v)) = self.builds.iter().enumerate().find(|(_, v)| v.b.kind == Kind::LarpCity) {
+            ui.horizontal(|ui| {
+                self.start_buttons(ui, act, &v.b, false);
+                if ui.add(ghost("Desktop shortcut")).on_hover_text("GTA VI.lnk on the desktop and in the Start menu").clicked() {
+                    act.push(Action::Shortcut);
+                }
+                self.uninstall_button(ui, act, i);
+                running_badge(ui, &v.running);
+            });
             ui.add_space(12.0);
         }
 
@@ -1377,6 +1477,10 @@ impl App {
                 }
             });
             ui.add_space(gap - 8.0);
+        }
+        if let Some(i) = self.builds.iter().position(|v| v.b.kind == Kind::LarpCity) {
+            ui.add_space(10.0);
+            self.storage(ui, act, i);
         }
         ui.add_space(4.0);
         ui.label(RichText::new("Everything is read again at start, after each action and when you come back to this window.").size(12.0).color(FAINT));
@@ -2069,6 +2173,7 @@ impl App {
     /// Play and Launcher; `first`: only the first way, as "Play".
     fn start_buttons(&self, ui: &mut egui::Ui, act: &mut Vec<Action>, b: &Build, first: bool) {
         let starts = b.starts();
+        let running = self.builds.iter().any(|v| v.b == *b && v.running.is_some());
         for (n, (label, s)) in starts.iter().enumerate().take(if first { 1 } else { starts.len() }) {
             let label = if first && label.starts_with("Play") { "Play" } else { label };
             let button = if n == 0 { primary(format!("\u{25B6} {label}")) } else { secondary(label) };
@@ -2076,17 +2181,19 @@ impl App {
                 builds::Start::Exe(p, a) | builds::Start::Hidden(p, a) => format!("{} {}", p.display(), a.join(" ")),
                 builds::Start::Script(p) => p.display().to_string(),
             };
-            if ui.add(button).on_hover_text(hover.trim_end().to_string()).clicked() {
+            if ui.add_enabled(!running, button).on_hover_text(hover.trim_end().to_string()).on_disabled_hover_text("Running now").clicked() {
                 act.push(Action::Start(b.name().to_string(), b.dir.clone(), s.clone()));
             }
         }
     }
 
-    fn offer_button(&self, ui: &mut egui::Ui, act: &mut Vec<Action>, i: usize, v: &BuildView, offer: &(Release, bool)) {
+    /// `short`: "Update" without the version (the Library shows it in a column).
+    fn offer_button(&self, ui: &mut egui::Ui, act: &mut Vec<Action>, i: usize, v: &BuildView, offer: &(Release, bool), short: bool) {
         let (r, pre) = offer;
-        let label = if v.installed.is_some() { format!("Update to {}", r.tag_name) } else { format!("Install {}", r.tag_name) };
+        let verb = if v.installed.is_some() { "Update" } else { "Install" };
+        let label = if short { verb.to_string() } else if v.installed.is_some() { format!("Update to {}", r.tag_name) } else { format!("Install {}", r.tag_name) };
         let b = if *pre { secondary(label) } else { primary(label) };
-        if ui.add_enabled(self.busy.is_none(), b).clicked() {
+        if ui.add_enabled(self.busy.is_none() && v.running.is_none(), b).clicked() {
             act.push(if v.b.kind == Kind::LarpCity { Action::QuickInstall(r.tag_name.clone()) } else { Action::Ask(Some(Ask::Install(i, r.tag_name.clone()))) });
         }
     }
@@ -2115,7 +2222,8 @@ impl App {
                         if name.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             act.push(Action::Tab(tab));
                         }
-                        ui.label(RichText::new(v.b.dir.display().to_string()).font(mono(11.0)).color(FAINT));
+                        path_label(ui, &v.b.dir);
+                        running_badge(ui, &v.running);
                     });
                     ui.label(RichText::new(v.installed.as_deref().unwrap_or("none")).font(mono(12.5)).color(TEXT));
                     ui.label(RichText::new(self.newest_text(v)).font(mono(12.5)).color(MUTED));
@@ -2123,7 +2231,7 @@ impl App {
                     ui.horizontal(|ui| {
                         self.start_buttons(ui, act, &v.b, true);
                         match &offer {
-                        Some(o) => self.offer_button(ui, act, i, v, o),
+                        Some(o) => self.offer_button(ui, act, i, v, o, true),
                         None => {
                             if ui.add(secondary("Open")).clicked() {
                                 act.push(Action::Tab(tab));
@@ -2167,7 +2275,7 @@ impl App {
             for t in &self.kerosene_at {
                 let Some(i) = self.builds.iter().position(|v| v.b == t.build) else { continue };
                 ui.label(RichText::new(t.build.name()).font(medium(13.5)).color(TEXT));
-                ui.label(RichText::new(t.mods.display().to_string()).font(mono(11.0)).color(FAINT));
+                path_label(ui, &t.mods);
                 ui.label(RichText::new(t.version.as_deref().unwrap_or("none")).font(mono(12.5)).color(TEXT));
                 let (tone, text) = self.kerosene_state(t);
                 pill(ui, tone, &text);
@@ -2247,7 +2355,7 @@ impl App {
                 for (i, s) in self.saves.iter().enumerate() {
                     ui.vertical(|ui| {
                         ui.label(RichText::new(s.build.name()).font(medium(13.5)).color(TEXT));
-                        ui.label(RichText::new(s.dir.display().to_string()).font(mono(11.0)).color(FAINT));
+                        path_label(ui, &s.dir);
                     });
                     ui.label(RichText::new(s.newest.map_or("-".into(), ago)).font(mono(12.5)).color(TEXT));
                     ui.label(RichText::new(s.containers.to_string()).font(mono(12.5)).color(TEXT));
@@ -2284,10 +2392,57 @@ impl App {
         );
     }
 
+    /// What the build takes on disk, and Clean up.
+    fn uninstall_button(&self, ui: &mut egui::Ui, act: &mut Vec<Action>, i: usize) {
+        let idle = self.busy.is_none() && self.view(i).is_some_and(|v| v.running.is_none());
+        if ui.add_enabled(idle, ghost("Uninstall")).on_hover_text("The build and what it left elsewhere, into the Recycle Bin").clicked() {
+            act.push(Action::AskUninstall(i));
+        }
+    }
+
+    fn storage(&self, ui: &mut egui::Ui, act: &mut Vec<Action>, i: usize) {
+        let Some(v) = self.view(i) else { return };
+        section(ui, "Storage");
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let Some(d) = &v.disk else {
+                ui.spinner();
+                return;
+            };
+            let sum = |l: &[(PathBuf, u64)]| l.iter().map(|x| x.1).sum::<u64>();
+            let free = sum(&d.removable());
+            rows(
+                ui,
+                &format!("storage{i}"),
+                &[
+                    ("Folder", builds::size_text(d.total), TEXT),
+                    ("Shader cache", builds::size_text(d.cache), TEXT),
+                    ("Install backups", format!("{} ({}, the newest stays)", builds::size_text(sum(&d.backups)), d.backups.len()), TEXT),
+                    ("Downloaded zips", builds::size_text(sum(&d.zips)), TEXT),
+                    ("Old shader caches", builds::size_text(sum(&d.stale)), if d.stale.is_empty() { MUTED } else { WARNING }),
+                    ("Old installs", format!("{} ({})", builds::size_text(sum(&d.olds)), d.olds.len()), if d.olds.is_empty() { MUTED } else { TEXT }),
+                ],
+            );
+            ui.add_space(8.0);
+            let b = ui.add_enabled(self.busy.is_none() && free > 0 && v.running.is_none(), secondary(format!("Clean up ({})", builds::size_text(free))));
+            if b.on_hover_text("Older install backups, downloaded zips and shader caches the installed version no longer reads").clicked() {
+                act.push(Action::Ask(Some(Ask::Clean(i))));
+            }
+            ui.label(RichText::new(format!("VI Tools keeps the last {} install backups on its own.", install::KEEP_BACKUPS)).size(12.0).color(FAINT));
+        });
+    }
+
     fn build_page(&self, ui: &mut egui::Ui, act: &mut Vec<Action>, i: usize) {
         let Some(v) = self.view(i) else { return };
         page_title(ui, v.b.name(), &v.b.dir.display().to_string());
-        ui.horizontal(|ui| self.start_buttons(ui, act, &v.b, false));
+        ui.horizontal(|ui| {
+            self.start_buttons(ui, act, &v.b, false);
+            if ui.add(ghost("Desktop shortcut")).on_hover_text(format!("GTA VI ({}).lnk on the desktop, starting it as Play does", v.b.name())).clicked() {
+                act.push(Action::BuildShortcut(i));
+            }
+            self.uninstall_button(ui, act, i);
+            running_badge(ui, &v.running);
+        });
         ui.add_space(12.0);
         let (tone, text, offer) = self.build_standing(v);
         let host = match &v.releases {
@@ -2305,11 +2460,16 @@ impl App {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if let Some(o) = &offer {
-                    self.offer_button(ui, act, i, v, o);
+                    self.offer_button(ui, act, i, v, o, false);
                 }
                 if let Some(r) = &v.rollback {
                     if ui.add_enabled(self.busy.is_none(), secondary(format!("Roll back to {}", r.from))).on_hover_text(format!("Takes the install of {} back", r.to)).clicked() {
                         act.push(Action::Ask(Some(Ask::RollBack(i))));
+                    }
+                }
+                if let Some((_, version)) = &v.previous {
+                    if ui.add_enabled(self.busy.is_none() && v.running.is_none(), secondary(format!("Switch back to {version}"))).on_hover_text("The install the fresh install replaced, from Old installs").clicked() {
+                        act.push(Action::Ask(Some(Ask::SwitchBack(i))));
                     }
                 }
                 if ui.add(ghost("Open folder")).clicked() {
@@ -2321,6 +2481,8 @@ impl App {
         ui.add_space(18.0);
         section(ui, "NVIDIA profile");
         self.nv_controls(ui, act, &v.b, &v.nv);
+        ui.add_space(18.0);
+        self.storage(ui, act, i);
         ui.add_space(18.0);
         section(ui, "Releases");
         let Some(Ok((host, list))) = &v.releases else {
@@ -2389,6 +2551,37 @@ impl App {
                     let into = at.iter().filter_map(|&i| self.view(i)).filter_map(|v| self.kerosene_at.iter().find(|t| t.build == v.b)).map(|t| format!("{}: {}", t.build.name(), t.mods.display())).collect();
                     (format!("Install {} {tag}?", mods::NAME), into, "Close the game first. Your Kerosene settings, outfits and bookmarks stay; replaced files go to Kerosene-backup next to each mods folder.".to_string(), "Install")
                 }
+                Ask::Clean(i) => {
+                    let Some(v) = self.view(*i) else { return };
+                    let Some(d) = &v.disk else { return };
+                    (
+                        format!("Clean up {}?", v.b.name()),
+                        d.removable().iter().map(|(p, s)| format!("{} ({})", p.display(), builds::size_text(*s))).collect(),
+                        "Removes these files. The newest install backup stays, so Roll back still works; downloaded zips are fetched again when needed.".to_string(),
+                        "Clean up",
+                    )
+                }
+                Ask::SwitchBack(i) => {
+                    let Some(v) = self.view(*i) else { return };
+                    let Some((dir, version)) = &v.previous else { return };
+                    (
+                        format!("Switch {} back to {version}?", v.b.name()),
+                        vec![dir.display().to_string()],
+                        format!("Close the game first. That folder takes the place of {} again, with the shader caches; the current install goes to {}, so you can switch again.", v.b.dir.display(), builds::OLD_INSTALLS),
+                        "Switch back",
+                    )
+                }
+                Ask::Uninstall(b, l) => {
+                    let mut note = "Close the game and its launcher first. Moves all of this to the Recycle Bin, with settings, mods and shader caches; you can restore it from there.".to_string();
+                    if !l.keys.is_empty() {
+                        note.push_str(" The registry keys are deleted for good.");
+                    }
+                    if let Some(s) = self.saves.iter().find(|s| s.build == *b && s.files > 0 && l.files.iter().any(|f| builds::within(&s.dir, f))) {
+                        note.push_str(&format!(" Its saves (last saved {}) go too: to keep them, copy them to another build on the Saves page first.", s.newest.map_or("-".into(), ago)));
+                    }
+                    let what = l.files.iter().map(|p| p.display().to_string()).chain(l.keys.iter().map(|k| format!("HKCU\\{k}"))).collect();
+                    (format!("Uninstall {}?", b.name()), what, note, "Uninstall")
+                }
                 Ask::UpdateAll => (
                     "Update everything?".to_string(),
                     self.update_all().into_iter().map(|(l, _)| l).collect(),
@@ -2418,7 +2611,7 @@ impl App {
             };
             ui.label(RichText::new(title).font(semibold(16.0)).color(TEXT));
             ui.add_space(4.0);
-            if !matches!(ask, Ask::UpdateAll) {
+            if matches!(ask, Ask::Install(..) | Ask::RollBack(_) | Ask::Kerosene(_) | Ask::Saves(_) | Ask::Restore(_)) {
                 ui.label(RichText::new("into").color(MUTED));
             }
             for w in what {
@@ -2426,6 +2619,14 @@ impl App {
             }
             ui.add_space(4.0);
             ui.add(egui::Label::new(RichText::new(note).size(12.0).color(FAINT)).wrap());
+            if let Ask::Install(i, _) = ask {
+                if self.view(*i).is_some_and(|v| v.b.kind == Kind::LarpMoreBetter) {
+                    let mut f = self.fresh;
+                    if ui.checkbox(&mut f, "Install into a fresh folder").on_hover_text("As larp-more-better asks for a new minor version: a new folder with your saves, settings and mods copied over and the shader caches moved over. The old folder goes to \"Old installs\" beside it, and Switch back puts it back.").changed() {
+                        act.push(Action::SetFresh(f));
+                    }
+                }
+            }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 if ui.add(primary(button)).clicked() {
@@ -2778,6 +2979,27 @@ impl eframe::App for App {
             self.check_all();
         }
         self.focused = focused;
+        if self.ticked.elapsed().as_secs() >= 2 {
+            self.ticked = std::time::Instant::now();
+            let procs = builds::running_programs();
+            for v in &mut self.builds {
+                v.running = v.b.running_in(&procs);
+            }
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(2));
+        if self.releases_checked.elapsed().as_secs() >= 3600 && self.busy.is_none() {
+            self.releases_checked = std::time::Instant::now();
+            self.check_releases();
+        }
+        // New updates: the taskbar button flashes, the title counts them.
+        let n = self.update_count();
+        if n != self.announced {
+            if n > self.announced {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(if n == 0 { "VI Tools".into() } else { format!("VI Tools ({n} update{})", if n == 1 { "" } else { "s" }) }));
+            self.announced = n;
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2806,7 +3028,7 @@ impl eframe::App for App {
                 self.releases(ui, &mut act);
                 return;
             }
-            egui::ScrollArea::vertical().id_salt("main").auto_shrink([false, false]).show(ui, |ui| match self.tab {
+            egui::ScrollArea::both().id_salt("main").auto_shrink([false, false]).show(ui, |ui| match self.tab {
                 Tab::Overview => self.overview(ui, &mut act),
                 Tab::Nvidia => self.nvidia(ui, &mut act),
                 Tab::Framegen => self.framegen(ui, &mut act),

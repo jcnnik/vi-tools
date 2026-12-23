@@ -215,6 +215,41 @@ pub fn file_version(_: &Path) -> Option<[u16; 4]> {
     None
 }
 
+/// The ProductVersion text of a program's version resource ("0.9.0-rc.4"), in its first language.
+#[cfg(windows)]
+pub fn product_version(path: &Path) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let file = wide(&path.to_string_lossy());
+    // SAFETY: buffers sized as the API asks; the pointers VerQueryValueW returns point into `buf`.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(file.as_ptr(), std::ptr::null_mut());
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        if GetFileVersionInfoW(file.as_ptr(), 0, size, buf.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
+        let (mut p, mut len): (*mut std::ffi::c_void, u32) = (std::ptr::null_mut(), 0);
+        if VerQueryValueW(buf.as_ptr().cast(), wide("\\VarFileInfo\\Translation").as_ptr(), &mut p, &mut len) == 0 || len < 4 {
+            return None;
+        }
+        let (lang, cp) = (*(p as *const u16), *(p as *const u16).add(1));
+        let key = wide(&format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\ProductVersion"));
+        if VerQueryValueW(buf.as_ptr().cast(), key.as_ptr(), &mut p, &mut len) == 0 || len == 0 {
+            return None;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(p as *const u16, len as usize));
+        Some(s.trim_end_matches('\0').trim().to_string()).filter(|s| !s.is_empty())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn product_version(_: &Path) -> Option<String> {
+    None
+}
+
 /// What the OptiScaler.ini has to say for this route, by section.
 const OPTI_INI: [(&str, &str, &str); 4] = [("Upscalers", "Dx12Upscaler", "dlss"), ("FrameGen", "Enabled", "true"), ("FrameGen", "FGInput", "dlssg"), ("FrameGen", "FGOutput", "xefg")];
 
@@ -658,6 +693,13 @@ fn extract_7z(path: &Path, names: &[&str]) -> R<Vec<(String, Vec<u8>)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_product_version() {
+        // build.rs puts the package version into every binary's resource, this test's too.
+        assert_eq!(product_version(&std::env::current_exe().unwrap()).as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(product_version(Path::new("C:/no/such/file.exe")), None);
+    }
 
     #[test]
     fn reads_the_generation_from_the_name() {

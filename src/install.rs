@@ -376,6 +376,7 @@ pub fn install(root: &Path, all: &[Release], rel: &Release, gpu: Gpu, installed:
         }
     }
     write_journal(&backup, from, &rel.tag_name, full, &s.added_files)?;
+    prune_backups(&state.join("backup"));
 
     // Keep only the installed zip: it is the comparison for the next update. Other state files
     // (framegen.txt, backups) stay.
@@ -584,6 +585,23 @@ fn installs(root: &Path) -> Vec<Rollback> {
     installs_in(&root.join(STATE).join("backup"))
 }
 
+/// How many install backups stay: the newest of them is what Roll back uses.
+pub const KEEP_BACKUPS: usize = 3;
+
+/// Removes all but the newest KEEP_BACKUPS folders in `backup` (rolled back ones count too).
+pub fn prune_backups(backup: &Path) {
+    for d in backups_by_age(backup).into_iter().skip(KEEP_BACKUPS) {
+        let _ = fs::remove_dir_all(d);
+    }
+}
+
+/// The folders in `backup`, newest first.
+pub fn backups_by_age(backup: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(backup).into_iter().flatten().flatten().filter(|e| e.path().is_dir()).map(|e| (e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH), e.path())).collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.into_iter().map(|(_, p)| p).collect()
+}
+
 /// The install backups in `backup`, newest first, without those already rolled back.
 fn installs_in(backup: &Path) -> Vec<Rollback> {
     let mut v: Vec<(std::time::SystemTime, Rollback)> = fs::read_dir(backup)
@@ -786,12 +804,7 @@ fn game_icon(game: &Path) -> Option<Vec<u8>> {
 /// Puts "GTA VI.lnk" on the desktop and in the Start menu's Programs. Its icon is gta6.ico from the
 /// Larp folder (larp ships none and its exe has no icon). Without one, it is made from the game's
 /// logos; without those, the icon of VI Tools.
-#[cfg(windows)]
 pub fn shortcuts(root: &Path) -> R<String> {
-    use windows::core::{Interface, HSTRING};
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
-    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs, IShellLinkW, SHGetKnownFolderPath, ShellLink, KF_FLAG_DEFAULT};
-
     let ico = root.join("gta6.ico");
     if !ico.is_file() {
         if let Some(b) = game_icon(Path::new(&game_dir(root).0)) {
@@ -800,31 +813,87 @@ pub fn shortcuts(root: &Path) -> R<String> {
     }
     let icon = if ico.is_file() { ico } else { std::env::current_exe()? };
     let cmd = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
+    let mut made = Vec::new();
+    for dir in [known_folder(true)?, known_folder(false)?] {
+        let file = dir.join("GTA VI.lnk");
+        make_link(&file, Path::new(&cmd), &shortcut_args(root), root, &icon, "Start GTA VI with larp", false)?;
+        made.push(file.display().to_string());
+    }
+    Ok(format!("made {}", made.join(" and ")))
+}
+
+/// The desktop (true) or the Start menu's Programs folder.
+#[cfg(windows)]
+pub fn known_folder(desktop: bool) -> R<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
     unsafe {
-        // A worker thread of its own: COM stays initialized until the thread ends.
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-        link.SetPath(&HSTRING::from(cmd))?;
-        link.SetArguments(&HSTRING::from(shortcut_args(root)))?;
-        link.SetWorkingDirectory(&HSTRING::from(root.as_os_str()))?;
-        link.SetIconLocation(&HSTRING::from(icon.as_os_str()), 0)?;
-        link.SetDescription(&HSTRING::from("Start GTA VI with larp"))?;
-        let save = link.cast::<IPersistFile>()?;
-        let mut made = Vec::new();
-        for id in [FOLDERID_Desktop, FOLDERID_Programs] {
-            let p = SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None)?;
-            let dir = PathBuf::from(p.to_string()?);
-            CoTaskMemFree(Some(p.0 as _));
-            let file = dir.join("GTA VI.lnk");
-            save.Save(&HSTRING::from(file.as_os_str()), true)?;
-            made.push(file.display().to_string());
-        }
-        Ok(format!("made {}", made.join(" and ")))
+        let p = SHGetKnownFolderPath(if desktop { &FOLDERID_Desktop } else { &FOLDERID_Programs }, KF_FLAG_DEFAULT, None)?;
+        let dir = PathBuf::from(p.to_string()?);
+        CoTaskMemFree(Some(p.0 as _));
+        Ok(dir)
     }
 }
 
 #[cfg(not(windows))]
-pub fn shortcuts(_: &Path) -> R<String> {
+pub fn known_folder(_: bool) -> R<PathBuf> {
+    Err("Windows only".into())
+}
+
+/// Writes a .lnk file; `minimized` starts the program's window minimized (a console that only waits).
+#[cfg(windows)]
+pub fn make_link(file: &Path, target: &Path, args: &str, dir: &Path, icon: &Path, desc: &str, minimized: bool) -> R<()> {
+    use windows::core::{Interface, HSTRING};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWMINNOACTIVE, SW_SHOWNORMAL};
+    unsafe {
+        // A worker thread of its own: COM stays initialized until the thread ends.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.SetPath(&HSTRING::from(target.as_os_str()))?;
+        link.SetArguments(&HSTRING::from(args))?;
+        link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()))?;
+        link.SetIconLocation(&HSTRING::from(icon.as_os_str()), 0)?;
+        link.SetDescription(&HSTRING::from(desc))?;
+        link.SetShowCmd(if minimized { SW_SHOWMINNOACTIVE } else { SW_SHOWNORMAL })?;
+        link.cast::<IPersistFile>()?.Save(&HSTRING::from(file.as_os_str()), true)?;
+    }
+    Ok(())
+}
+
+/// The shortcuts on the desktop and in the Start menu that start in `dir` or a folder below it. Only the
+/// working folder is read: VI Tools' own shortcuts to scripts have cmd.exe as their target.
+#[cfg(windows)]
+pub fn links_into(dir: &Path) -> Vec<PathBuf> {
+    use windows::core::{Interface, HSTRING};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    let starts_in = |file: &Path| -> R<PathBuf> {
+        let mut buf = [0u16; 1024];
+        unsafe {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            link.cast::<IPersistFile>()?.Load(&HSTRING::from(file.as_os_str()), STGM_READ)?;
+            link.GetWorkingDirectory(&mut buf)?;
+        }
+        Ok(PathBuf::from(String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(0)])))
+    };
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let mut files: Vec<PathBuf> = known_folder(true).ok().and_then(|d| fs::read_dir(d).ok()).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    if let Ok(programs) = known_folder(false) {
+        files.extend(files_below(&programs).iter().map(|f| programs.join(f)));
+    }
+    files.retain(|f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) && starts_in(f).is_ok_and(|d| crate::builds::within(&d, dir)));
+    files
+}
+
+#[cfg(not(windows))]
+pub fn links_into(_: &Path) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+#[cfg(not(windows))]
+pub fn make_link(_: &Path, _: &Path, _: &str, _: &Path, _: &Path, _: &str, _: bool) -> R<()> {
     Err("Windows only".into())
 }
 
