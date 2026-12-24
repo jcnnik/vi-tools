@@ -1,6 +1,6 @@
 [package]
 name = "vi-tools"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2021"
 description = "Keeps GTA VI builds (LarpCity, Vodka, Kelvaroq, larp-more-better) and the Kerosene mod menu up to date, syncs saves between them, with NVIDIA profiles and LarpCity frame generation"
 license = "GPL-3.0-or-later"
@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 diffy = "0.4"
 eframe = "0.38"
+image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sevenz-rust2 = { version = "0.27", default-features = false }

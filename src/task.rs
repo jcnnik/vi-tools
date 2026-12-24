@@ -39,6 +39,8 @@ pub enum Event {
     BuildNv(std::path::PathBuf, Result<Option<nv::Status>, String>),
     /// What the build in that folder takes on disk.
     BuildDisk(std::path::PathBuf, crate::builds::Disk),
+    /// The builds' cover pictures.
+    Covers(Vec<crate::covers::Cover>),
     /// Kerosene's release list.
     ModReleases(Result<(String, Vec<Release>), String>),
     Fg(FgStatus),
@@ -54,7 +56,7 @@ pub enum Event {
 #[derive(Clone)]
 pub struct Worker {
     tx: Sender<Event>,
-    ctx: eframe::egui::Context,
+    pub ctx: eframe::egui::Context,
 }
 
 impl Worker {

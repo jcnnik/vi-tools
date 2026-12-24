@@ -6,6 +6,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod builds;
+mod covers;
 mod dlc;
 mod fgfix;
 mod framegen;

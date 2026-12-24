@@ -10,6 +10,7 @@ use std::sync::Arc;
 use eframe::egui::{self, vec2, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText, Stroke};
 
 use crate::builds::{self, Build, Kind};
+use crate::covers;
 use crate::dlc::{self, DlcStatus};
 use crate::fgfix::{self, FgStatus, FileState, Launch};
 use crate::framegen::{self, Gen, MfgStatus};
@@ -173,18 +174,35 @@ fn primary(text: impl Into<String>) -> egui::Button<'static> {
         .min_size(vec2(0.0, 32.0))
 }
 
-/// Orange button with a warning sign: something still needs doing here. Green stays for "done".
+/// Orange button: something still needs doing here. Green stays for "done".
 fn attention(text: impl Into<String>) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(format!("⚠ {}", text.into())).font(medium(13.5)).color(BG))
+    egui::Button::new(RichText::new(text.into()).font(medium(13.5)).color(BG))
         .fill(WARNING)
         .stroke(Stroke::NONE)
         .corner_radius(6)
         .min_size(vec2(0.0, 32.0))
 }
 
+/// A small warning triangle, drawn: the font's own is a colored emoji that ignores the text color.
+fn paint_sign(p: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let tri = vec![c + vec2(0.0, -5.5), c + vec2(6.0, 5.0), c + vec2(-6.0, 5.0)];
+    p.add(egui::Shape::convex_polygon(tri, Color32::TRANSPARENT, Stroke::new(1.3, color)));
+    p.line_segment([c + vec2(0.0, -1.5), c + vec2(0.0, 1.6)], Stroke::new(1.3, color));
+    p.circle_filled(c + vec2(0.0, 3.3), 0.8, color);
+}
+
+fn sign(ui: &mut egui::Ui, color: Color32) {
+    let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), egui::Sense::hover());
+    paint_sign(ui.painter(), r.center(), color);
+}
+
 /// Orange line with a warning sign under a control that still needs a click.
 fn todo_note(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(format!("⚠ {text}")).size(12.5).color(WARNING));
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        sign(ui, WARNING);
+        ui.add(egui::Label::new(RichText::new(text).size(12.5).color(WARNING)).wrap());
+    });
 }
 
 /// Outlined button for everything else.
@@ -202,17 +220,17 @@ fn ghost(text: impl Into<String>) -> egui::Button<'static> {
 fn pill(ui: &mut egui::Ui, tone: Tone, text: &str) {
     let c = tone.color();
     let todo = matches!(tone, Tone::Warn | Tone::Bad);
-    let text = if todo { format!("⚠ {text}") } else { text.to_owned() };
-    let galley = ui.painter().layout_no_wrap(text, medium(12.0), c);
-    let size = vec2(galley.size().x + if todo { 20.0 } else { 29.0 }, 22.0);
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), medium(12.0), c);
+    let left = if todo { 25.0 } else { 20.0 };
+    let (rect, _) = ui.allocate_exact_size(vec2(galley.size().x + left + 10.0, 22.0), egui::Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(255), c.gamma_multiply(0.14));
-    if !todo {
+    if todo {
+        paint_sign(p, egui::pos2(rect.left() + 15.0, rect.center().y), c);
+    } else {
         p.circle_filled(egui::pos2(rect.left() + 12.0, rect.center().y), 3.0, c);
     }
-    let x = rect.left() + if todo { 10.0 } else { 20.0 };
-    p.galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, c);
+    p.galley(egui::pos2(rect.left() + left, rect.center().y - galley.size().y / 2.0), galley, c);
 }
 
 /// A button across the whole width, its text centered.
@@ -230,7 +248,7 @@ fn segmented(ui: &mut egui::Ui, enabled: bool, options: &[&str], selected: Optio
     segmented_rec(ui, enabled, options, selected, None)
 }
 
-/// `segmented` with one option to point the player at: orange with a warning sign while not chosen,
+/// `segmented` with one option to point the player at: orange and named as recommended while not chosen,
 /// tinted green once it is.
 fn segmented_rec(ui: &mut egui::Ui, enabled: bool, options: &[&str], selected: Option<usize>, recommended: Option<usize>) -> Option<usize> {
     let mut clicked = None;
@@ -246,7 +264,7 @@ fn segmented_rec(ui: &mut egui::Ui, enabled: bool, options: &[&str], selected: O
                     (false, true) => (BG, WARNING),
                     (false, false) => (MUTED, Color32::TRANSPARENT),
                 };
-                let label = if rec && !on { format!("⚠ {o}") } else { o.to_string() };
+                let label = if rec && !on { format!("{o} (recommended)") } else { o.to_string() };
                 let b = egui::Button::new(RichText::new(label).font(medium(13.0)).color(text))
                     .fill(fill)
                     .stroke(Stroke::NONE)
@@ -276,25 +294,23 @@ fn section(ui: &mut egui::Ui, title: &str) {
 
 /// One entry of the sidebar, indented by `indent` points.
 fn nav_item(ui: &mut egui::Ui, act: &mut Vec<Action>, t: Tab, name: &str, on: bool, tone: Option<Tone>, indent: i8) {
-    let fill = if on { SUCCESS.gamma_multiply(0.12) } else { Color32::TRANSPARENT };
+    let fill = if on { SURFACE_HOVER } else { Color32::TRANSPARENT };
     let size = if indent > 12 { 13.0 } else { 13.5 };
     let r = Frame::new().fill(fill).corner_radius(7).inner_margin(Margin { left: indent, right: 10, top: 7, bottom: 7 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        ui.spacing_mut().interact_size.y = 20.0;
         ui.horizontal(|ui| {
             ui.label(RichText::new(name).font(medium(size)).color(if on { TEXT } else { MUTED }));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 // Only states that ask for something get a sign: green everywhere is noise.
                 if let Some(tone) = tone.filter(|t| matches!(t, Tone::Warn | Tone::Bad)) {
-                    ui.label(RichText::new("⚠").font(medium(13.0)).color(tone.color()));
+                    sign(ui, tone.color());
                 }
             });
         });
     });
     let resp = ui.interact(r.response.rect, egui::Id::unique(("nav", name, indent)), egui::Sense::click());
-    if on {
-        let rect = r.response.rect;
-        ui.painter().rect_filled(egui::Rect::from_min_size(rect.left_top() + vec2(0.0, 8.0), vec2(2.0, rect.height() - 16.0)), 1, SUCCESS);
-    } else if resp.hovered() {
+    if !on && resp.hovered() {
         ui.painter().rect_filled(r.response.rect, 7, SURFACE_HOVER.gamma_multiply(0.6));
     }
     if resp.clicked() {
@@ -530,6 +546,8 @@ struct App {
     /// The folders searched for builds, and what was found there.
     bases: Vec<PathBuf>,
     builds: Vec<BuildView>,
+    /// The cover of each kind of build, small and large. Empty without the game's splash picture.
+    covers: Vec<(Kind, egui::TextureHandle, egui::TextureHandle)>,
     kerosene: Option<Result<(String, Arc<Vec<Release>>), String>>,
     kerosene_at: Vec<mods::Target>,
     saves: Vec<Saves>,
@@ -612,6 +630,7 @@ impl App {
             rx,
             bases,
             builds: Vec::new(),
+            covers: Vec::new(),
             kerosene: None,
             kerosene_at: Vec::new(),
             saves: Vec::new(),
@@ -683,8 +702,29 @@ impl App {
         if matches!(self.tab, Tab::Build(_)) || (self.tab.larp() && self.root.is_none()) {
             self.tab = Tab::Library;
         }
+        self.load_covers();
         self.check_all();
         self.check_releases();
+    }
+
+    /// Looks for the game's splash picture where the builds are and where they expect the game.
+    fn load_covers(&self) {
+        let mut dirs = self.bases.clone();
+        dirs.extend(self.builds.iter().filter_map(|v| fgfix::read_text(&v.b.dir.join("game-dir.txt"))).map(|t| PathBuf::from(t.trim())));
+        dirs.extend(self.root.as_ref().map(|r| PathBuf::from(install::game_dir(r).0)));
+        let kinds: Vec<Kind> = self.builds.iter().map(|v| v.b.kind).collect();
+        self.w.spawn_quiet(move |w| w.send(Event::Covers(covers::load(&dirs, &kinds))));
+    }
+
+    /// Draws a build's cover into `rect`, or its first letter without one.
+    fn cover(&self, ui: &egui::Ui, b: &Build, rect: egui::Rect, large: bool, radius: CornerRadius) {
+        if let Some((_, s, l)) = self.covers.iter().find(|c| c.0 == b.kind) {
+            egui::Image::new(if large { l } else { s }).corner_radius(radius).paint_at(ui, rect);
+        } else {
+            ui.painter().rect_filled(rect, radius, SURFACE_HOVER);
+            let first = b.name().chars().next().unwrap_or(' ').to_uppercase().to_string();
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, first, semibold(28.0), FAINT);
+        }
     }
 
     /// The build at that place in `builds`, if it is still there.
@@ -882,6 +922,10 @@ impl App {
                     self.releases_err = Some(e);
                 }
                 Event::Ask(q) => self.question = Some(q),
+                Event::Covers(v) => {
+                    let tex = |k: Kind, size: &str, i| self.w.ctx.load_texture(format!("cover-{}-{size}", k.name()), i, egui::TextureOptions::LINEAR);
+                    self.covers = v.into_iter().map(|c| (c.kind, tex(c.kind, "small", c.small), tex(c.kind, "large", c.large))).collect();
+                }
                 Event::SelfChecked { manual, result } => {
                     self.self_check = match result {
                         Ok(Some(r)) => {
@@ -1609,7 +1653,7 @@ impl App {
                     });
                 });
                 if self.releases_from == Host::Gitea {
-                    ui.label(RichText::new(format!("⚠ GitHub unreachable: list from {} (fallback).", Host::Gitea.domain())).size(12.0).color(WARNING));
+                    todo_note(ui, &format!("GitHub unreachable: list from {} (fallback).", Host::Gitea.domain()));
                 }
                 ui.add_space(4.0);
                 let cur = Gpu::ALL.iter().position(|g| Some(*g) == self.gpu);
@@ -2176,7 +2220,9 @@ impl App {
         let running = self.builds.iter().any(|v| v.b == *b && v.running.is_some());
         for (n, (label, s)) in starts.iter().enumerate().take(if first { 1 } else { starts.len() }) {
             let label = if first && label.starts_with("Play") { "Play" } else { label };
-            let button = if n == 0 { primary(format!("\u{25B6} {label}")) } else { secondary(label) };
+            let button = if n == 0 { primary(label) } else { secondary(label) };
+            // In the Library the buttons of all rows line up.
+            let button = if first { button.min_size(vec2(88.0, 32.0)) } else { button };
             let hover = match s {
                 builds::Start::Exe(p, a) | builds::Start::Hidden(p, a) => format!("{} {}", p.display(), a.join(" ")),
                 builds::Start::Script(p) => p.display().to_string(),
@@ -2192,7 +2238,7 @@ impl App {
         let (r, pre) = offer;
         let verb = if v.installed.is_some() { "Update" } else { "Install" };
         let label = if short { verb.to_string() } else if v.installed.is_some() { format!("Update to {}", r.tag_name) } else { format!("Install {}", r.tag_name) };
-        let b = if *pre { secondary(label) } else { primary(label) };
+        let b = if short { attention(label).min_size(vec2(72.0, 32.0)) } else if *pre { secondary(label) } else { primary(label) };
         if ui.add_enabled(self.busy.is_none() && v.running.is_none(), b).clicked() {
             act.push(if v.b.kind == Kind::LarpCity { Action::QuickInstall(r.tag_name.clone()) } else { Action::Ask(Some(Ask::Install(i, r.tag_name.clone()))) });
         }
@@ -2205,43 +2251,12 @@ impl App {
             f.retain(|d| seen.insert(d.clone()));
             f
         };
-        page_title(ui, "Library", &format!("{} builds in {}. Everything is checked again at start and with Check again.", self.builds.len(), folders.join(", ")));
-        card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            egui::Grid::new("library").num_columns(5).spacing([24.0, 14.0]).show(ui, |ui| {
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                for h in ["Build", "Installed", "Newest", "State", ""] {
-                    ui.label(RichText::new(h).size(12.0).color(FAINT));
-                }
-                ui.end_row();
-                for (i, v) in self.builds.iter().enumerate() {
-                    let (tone, text, offer) = self.build_standing(v);
-                    let tab = if v.b.kind == Kind::LarpCity { Tab::Overview } else { Tab::Build(i) };
-                    ui.vertical(|ui| {
-                        let name = ui.add(egui::Label::new(RichText::new(v.b.name()).font(semibold(14.5)).color(TEXT)).sense(egui::Sense::click()));
-                        if name.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            act.push(Action::Tab(tab));
-                        }
-                        path_label(ui, &v.b.dir);
-                        running_badge(ui, &v.running);
-                    });
-                    ui.label(RichText::new(v.installed.as_deref().unwrap_or("none")).font(mono(12.5)).color(TEXT));
-                    ui.label(RichText::new(self.newest_text(v)).font(mono(12.5)).color(MUTED));
-                    pill(ui, tone, &text);
-                    ui.horizontal(|ui| {
-                        self.start_buttons(ui, act, &v.b, true);
-                        match &offer {
-                        Some(o) => self.offer_button(ui, act, i, v, o, true),
-                        None => {
-                            if ui.add(secondary("Open")).clicked() {
-                                act.push(Action::Tab(tab));
-                            }
-                        }
-                    }
-                    });
-                    ui.end_row();
-                }
-            });
+        page_title(ui, "Library", &folders.join(", "));
+        for (i, v) in self.builds.iter().enumerate() {
+            self.library_row(ui, act, i, v);
+            ui.add_space(2.0);
+        }
+        {
             let n = self.update_all().len();
             if n > 0 {
                 ui.add_space(8.0);
@@ -2249,12 +2264,63 @@ impl App {
                     act.push(Action::Ask(Some(Ask::UpdateAll)));
                 }
             }
-        });
+        }
         ui.add_space(16.0);
         section(ui, "Mods");
         card(ui, |ui| {
             ui.set_width(ui.available_width());
             self.kerosene_rows(ui, act);
+        });
+    }
+
+    /// One build: its cover, name, version and state, the buttons on the right.
+    fn library_row(&self, ui: &mut egui::Ui, act: &mut Vec<Action>, i: usize, v: &BuildView) {
+        const HEIGHT: f32 = 84.0;
+        let (tone, text, offer) = self.build_standing(v);
+        let tab = if v.b.kind == Kind::LarpCity { Tab::Overview } else { Tab::Build(i) };
+        Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, BORDER)).corner_radius(8).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.set_height(HEIGHT);
+                let wide = ui.available_width() > 600.0;
+                if wide {
+                    let (rect, r) = ui.allocate_exact_size(vec2(HEIGHT * 16.0 / 9.0, HEIGHT), egui::Sense::click());
+                    self.cover(ui, &v.b, rect, false, CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 });
+                    if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        act.push(Action::Tab(tab));
+                    }
+                }
+                ui.add_space(if wide { 10.0 } else { 18.0 });
+                ui.vertical(|ui| {
+                    ui.spacing_mut().interact_size.y = 22.0;
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        let name = ui.add(egui::Label::new(RichText::new(v.b.name()).font(semibold(16.0)).color(TEXT)).sense(egui::Sense::click()));
+                        if name.on_hover_text(v.b.dir.display().to_string()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            act.push(Action::Tab(tab));
+                        }
+                        running_badge(ui, &v.running);
+                    });
+                    ui.horizontal(|ui| {
+                        if let Some(t) = &v.installed {
+                            ui.label(RichText::new(t).font(mono(12.5)).color(MUTED));
+                        }
+                        pill(ui, tone, &text);
+                    });
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(16.0);
+                    self.start_buttons(ui, act, &v.b, true);
+                    match &offer {
+                        Some(o) => self.offer_button(ui, act, i, v, o, true),
+                        None => {
+                            if ui.add(secondary("Open").min_size(vec2(72.0, 32.0))).clicked() {
+                                act.push(Action::Tab(tab));
+                            }
+                        }
+                    }
+                });
+            });
         });
     }
 
@@ -2266,22 +2332,21 @@ impl App {
             ui.label(RichText::new(format!("newest {}", newest.map_or("-", |r| r.tag_name.as_str()))).font(mono(12.0)).color(MUTED));
         });
         ui.add_space(6.0);
-        egui::Grid::new("kerosene").num_columns(5).spacing([24.0, 10.0]).show(ui, |ui| {
+        egui::Grid::new("kerosene").num_columns(4).min_col_width(90.0).spacing([24.0, 10.0]).show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            for h in ["Build", "Mods folder", "Installed", "State", ""] {
+            for h in ["Build", "Installed", "State", ""] {
                 ui.label(RichText::new(h).size(12.0).color(FAINT));
             }
             ui.end_row();
             for t in &self.kerosene_at {
                 let Some(i) = self.builds.iter().position(|v| v.b == t.build) else { continue };
-                ui.label(RichText::new(t.build.name()).font(medium(13.5)).color(TEXT));
-                path_label(ui, &t.mods);
+                ui.label(RichText::new(t.build.name()).font(medium(13.5)).color(TEXT)).on_hover_text(t.mods.display().to_string());
                 ui.label(RichText::new(t.version.as_deref().unwrap_or("none")).font(mono(12.5)).color(TEXT));
                 let (tone, text) = self.kerosene_state(t);
                 pill(ui, tone, &text);
                 match (&t.blocked, newest) {
                     (Some(why), _) => {
-                        ui.label(RichText::new("⚠ blocked").size(12.5).color(WARNING)).on_hover_text(why);
+                        ui.label(RichText::new("Blocked").size(12.5).color(WARNING)).on_hover_text(why);
                     }
                     (None, Some(n)) if t.version.as_ref().is_none_or(|v| !builds::same_version(v, &n.tag_name)) => {
                         let b = if t.version.is_some() { primary("Update") } else { secondary("Install") };
@@ -2434,14 +2499,24 @@ impl App {
 
     fn build_page(&self, ui: &mut egui::Ui, act: &mut Vec<Action>, i: usize) {
         let Some(v) = self.view(i) else { return };
-        page_title(ui, v.b.name(), &v.b.dir.display().to_string());
-        ui.horizontal(|ui| {
-            self.start_buttons(ui, act, &v.b, false);
-            if ui.add(ghost("Desktop shortcut")).on_hover_text(format!("GTA VI ({}).lnk on the desktop, starting it as Play does", v.b.name())).clicked() {
-                act.push(Action::BuildShortcut(i));
+        ui.horizontal_top(|ui| {
+            if ui.available_width() > 640.0 {
+                let (rect, _) = ui.allocate_exact_size(vec2(213.0, 120.0), egui::Sense::hover());
+                self.cover(ui, &v.b, rect, true, CornerRadius::same(8));
+                ui.add_space(12.0);
             }
-            self.uninstall_button(ui, act, i);
-            running_badge(ui, &v.running);
+            ui.vertical(|ui| {
+                ui.add_space(6.0);
+                page_title(ui, v.b.name(), &v.b.dir.display().to_string());
+                ui.horizontal_wrapped(|ui| {
+                    self.start_buttons(ui, act, &v.b, false);
+                    if ui.add(ghost("Desktop shortcut")).on_hover_text(format!("GTA VI ({}).lnk on the desktop, starting it as Play does", v.b.name())).clicked() {
+                        act.push(Action::BuildShortcut(i));
+                    }
+                    self.uninstall_button(ui, act, i);
+                    running_badge(ui, &v.running);
+                });
+            });
         });
         ui.add_space(12.0);
         let (tone, text, offer) = self.build_standing(v);
@@ -2658,7 +2733,11 @@ impl App {
                 ui.spinner();
                 ui.label(RichText::new(b).color(MUTED));
             } else if let Some((l, s)) = self.log.last() {
-                ui.label(RichText::new(s).color(level_color(*l)));
+                // Cut to one line, clear of the Log button; the whole text on hover.
+                ui.scope(|ui| {
+                    ui.set_max_width((ui.available_width() - 80.0).max(80.0));
+                    ui.add(egui::Label::new(RichText::new(s).color(level_color(*l))).truncate()).on_hover_text(s);
+                });
             } else {
                 ui.label(RichText::new("Ready").color(FAINT));
             }
