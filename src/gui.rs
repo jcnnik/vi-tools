@@ -2142,7 +2142,7 @@ impl App {
     }
 
     fn pick_base(&mut self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
-        page_title(ui, "Choose your builds folder", "The folder that holds your builds (LarpCity, Vodka, Kelvaroq, larp-more-better), or a Builds folder inside it. Next time, put vi-tools.exe in it and it opens right away.");
+        page_title(ui, "Choose your builds folder", "The folder that holds your builds (LarpCity, Vodka, Tequila, Kelvaroq, larp-more-better), or a Builds folder inside it. Next time, put vi-tools.exe in it and it opens right away.");
         card(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {

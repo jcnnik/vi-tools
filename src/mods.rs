@@ -41,8 +41,8 @@ impl Target {
 pub fn targets(builds: &[Build]) -> Vec<Target> {
     builds
         .iter()
-        // Kerosene knows the larps, Vodka and (by hand) Kelvaroq, not the projects added by link.
-        .filter(|b| b.kind != Kind::Custom)
+        // Kerosene knows the larps, Vodka and (by hand) Kelvaroq, not Tequila or the projects added by link.
+        .filter(|b| !matches!(b.kind, Kind::Custom | Kind::Tequila))
         .map(|b| {
             let mods = match b.kind {
                 Kind::Kelvaroq => std::env::var_os("LOCALAPPDATA").map_or_else(|| b.dir.join("mods"), |l| PathBuf::from(l).join("Kelvaroq").join("mods")),

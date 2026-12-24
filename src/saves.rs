@@ -35,6 +35,9 @@ pub fn data_dir(b: &Build) -> Option<PathBuf> {
         Kind::Kelvaroq => local.map(|l| l.join("Kelvaroq").join("data")),
         _ if b.dir.join("data").is_dir() => Some(b.dir.join("data")),
         Kind::Custom => None,
+        // A portable one makes its data folder at the first start; else the launcher's profile holds it.
+        Kind::Tequila if ["tequila-portable.txt", "vodka-portable.txt", "launcher-config.json"].iter().any(|f| b.dir.join(f).is_file()) => Some(b.dir.join("data")),
+        Kind::Tequila => std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("app.tequila.launcher").join("data")),
         // larp and its forks, Vodka's setup install among them.
         _ => local.map(|l| l.join("larp").join("data")),
     }

@@ -1,4 +1,4 @@
-//! The builds VI Tools manages side by side (LarpCity, Vodka, Kelvaroq, larp-more-better): which one a
+//! The builds VI Tools manages side by side (LarpCity, Vodka, Tequila, Kelvaroq, larp-more-better): which one a
 //! folder holds, the version in it, its releases (GitHub, else the project's mirror) and installing a
 //! release in place. LarpCity keeps its own installer (install.rs: packages per graphics card, merged
 //! scripts); the others take their one Windows zip, keep the player's files and back up what they replace.
@@ -24,6 +24,8 @@ pub const STATE: &str = ".vi-tools";
 pub enum Kind {
     LarpCity,
     Vodka,
+    /// A fork of Vodka with its layout.
+    Tequila,
     Kelvaroq,
     LarpMoreBetter,
     /// Added by the player from a repository link.
@@ -109,6 +111,7 @@ impl Kind {
         match self {
             Kind::LarpCity => "LarpCity",
             Kind::Vodka => "Vodka",
+            Kind::Tequila => "Tequila",
             Kind::Kelvaroq => "Kelvaroq",
             Kind::LarpMoreBetter => "larp-more-better",
             Kind::Custom => "Custom",
@@ -119,6 +122,7 @@ impl Kind {
         match self {
             Kind::LarpCity => Source::of(&[("github.com", install::REPO), ("git.larpcity.xyz", install::REPO)]),
             Kind::Vodka => Source::of(&[("github.com", "skuza-oss/vodka"), ("git.gtahub.st", "skuza/vodka")]),
+            Kind::Tequila => Source::of(&[("github.com", "recompdev/tequila")]),
             Kind::Kelvaroq => Source::of(&[("github.com", "fablinoo/kelvaroq")]),
             Kind::LarpMoreBetter => Source::of(&[("github.com", "larp-more-better/larp-more-better"), ("git.gtahub.st", "larp-more-better/larp-more-better")]),
             Kind::Custom => Source::of(&[]),
@@ -131,6 +135,7 @@ impl Kind {
         match self {
             Kind::LarpCity => nv::Target::new("Larp (shader heap)", &["larp.exe"]),
             Kind::Vodka => nv::Target::new("VODKA (G-SYNC)", &["vodka.exe"]),
+            Kind::Tequila => nv::Target::new("larp", &["tequila.exe"]),
             Kind::Kelvaroq => nv::Target::new("Kelvaroq", &["kelvaroq-engine.exe"]),
             Kind::LarpMoreBetter => nv::Target::new("Larp (shader heap)", &["larp.exe", "larp-znver5.exe"]),
             Kind::Custom => nv::Target::new("", &[]),
@@ -147,6 +152,7 @@ impl Kind {
         match self {
             Kind::LarpCity => &["bin/larp.exe"],
             Kind::Vodka => &["vodka.exe", "vodka-launcher.exe"],
+            Kind::Tequila => &["tequila.exe", "tequila-launcher.exe"],
             Kind::Kelvaroq => &["Kelvaroq.exe", "kelvaroq-desktop.exe", "native/kelvaroq-engine.exe"],
             Kind::LarpMoreBetter => &["bin/larp.exe", "bin/larp-znver5.exe", "larp-launcher.exe"],
             Kind::Custom => &[],
@@ -162,6 +168,8 @@ impl Kind {
             Some(Kind::LarpMoreBetter)
         } else if dir.join("vodka.exe").is_file() {
             Some(Kind::Vodka)
+        } else if dir.join("tequila.exe").is_file() {
+            Some(Kind::Tequila)
         } else if dir.join("Kelvaroq.exe").is_file() && dir.join("kelvaroq-files.json").is_file() {
             Some(Kind::Kelvaroq)
         } else {
@@ -182,6 +190,7 @@ impl Kind {
             // The launcher names release candidates ("0.9.0-rc.4"); their CHANGELOG.md says "## 0.9.0" already.
             Kind::Vodka => crate::framegen::product_version(&dir.join("vodka-launcher.exe"))
                 .or_else(|| fs::read_to_string(dir.join("CHANGELOG.md")).ok()?.lines().find_map(|l| l.strip_prefix("## ")?.split_whitespace().next().map(str::to_string))),
+            Kind::Tequila => crate::framegen::product_version(&dir.join("tequila-launcher.exe")),
             Kind::Kelvaroq => first_line(&dir.join("RELEASE_NOTES.md"))?.split_whitespace().last().map(str::to_string),
             Kind::Custom => first_line(&dir.join(STATE).join(VERSION_FILE)).filter(|s| !s.is_empty()),
         }
@@ -191,6 +200,7 @@ impl Kind {
     pub fn asset(self, r: &Release) -> Option<&Asset> {
         let wants = |name: &str| match self {
             Kind::Vodka => name == "vodka-win64.zip",
+            Kind::Tequila => name == "tequila-win64.zip",
             Kind::Kelvaroq => name.ends_with("-windows-x64.zip"),
             // 0.6: larp-more-better-v0.6.3-universal.zip; 0.7: LarpMoreBetter-0.7.0-hotfix1.zip (the -dropin one only patches a 0.7.0 folder).
             Kind::LarpMoreBetter => name.ends_with("-universal.zip") || (name.starts_with("LarpMoreBetter-") && name.ends_with(".zip") && !name.ends_with("-dropin.zip")),
@@ -205,7 +215,7 @@ impl Kind {
     /// Files and folders of the player: kept when they exist, whatever the zip has.
     fn protected(self) -> fn(&str) -> bool {
         match self {
-            Kind::Vodka => |rel| {
+            Kind::Vodka | Kind::Tequila => |rel| {
                 ["cache/", "data/", "logs/", "mods/", "webview/", "Kerosene-backup/", ".vi-tools/"].iter().any(|p| rel.starts_with(p))
                     || ["launcher-config.json", "launcher-window.json", "bindings.ini", "xinput1_4.dll"].contains(&rel)
             },
@@ -227,7 +237,7 @@ impl Kind {
     /// so no replacement shader of an older version stays.
     fn owned(self) -> &'static [&'static str] {
         match self {
-            Kind::Vodka => &["shader-replace/"],
+            Kind::Vodka | Kind::Tequila => &["shader-replace/"],
             // What older packages had and newer ones dropped: the 0.5 shader pack (0.6.3 warns that its .dxil
             // files override the native shaders) and the 0.6 scripts, which 0.7's larp-launcher.exe replaces.
             Kind::LarpMoreBetter => &[
@@ -279,6 +289,11 @@ impl Build {
     pub fn open(dir: &Path) -> Option<Self> {
         if let Some(f) = fs::read(dir.join(STATE).join(SOURCE_FILE)).ok().and_then(|b| serde_json::from_slice::<SourceFile>(&b).ok()) {
             let source = Source::parse(&f.repo).ok()?;
+            // Added by the link of a project VI Tools knows: that build, with all it knows about it.
+            // Not LarpCity, whose own installer keeps its state elsewhere.
+            if let Some(k) = Kind::detect(dir).filter(|k| *k != Kind::LarpCity && k.source().hosts.iter().any(|(h, r)| format!("{h}/{r}").eq_ignore_ascii_case(&source.label()))) {
+                return Some(Self::fixed(k, dir.to_path_buf()));
+            }
             let custom = Custom { name: f.name, source, exes: programs_in(dir) };
             return Some(Self { kind: Kind::Custom, dir: dir.to_path_buf(), custom: Some(Arc::new(custom)) });
         }
@@ -345,6 +360,8 @@ impl Build {
             Kind::LarpCity => vec![("Play Series X", exe("series-x.cmd", &[])), ("Play Series S", exe("series-s.cmd", &[]))],
             // --play: the launcher's Quick Play, with its settings and no window.
             Kind::Vodka => vec![("Play", exe("vodka-launcher.exe", &["--play"])), ("Launcher", exe("vodka-launcher.exe", &[]))],
+            // Its launcher has no --play.
+            Kind::Tequila => vec![("Launcher", exe("tequila-launcher.exe", &[]))],
             // shortcut: plays the first game of Kelvaroq's library; pass its path once the library holds more than one.
             Kind::Kelvaroq => vec![("Play", Start::Hidden(self.dir.join("kelvaroq-cli.exe"), vec!["launch", "1"])), ("Launcher", exe("Kelvaroq.exe", &[]))],
             // launch.ps1 without -Profile takes the preset saved in the launcher.
@@ -566,7 +583,8 @@ fn user_data(kind: Kind, others: &[Kind]) -> Vec<(&'static str, &'static str)> {
     let mut v: Vec<(&str, &str)> = match kind {
         _ if others.contains(&kind) => vec![],
         Kind::Kelvaroq => vec![("LOCALAPPDATA", "Kelvaroq"), ("APPDATA", "Kelvaroq")],
-        Kind::Vodka => vec![("LOCALAPPDATA", "app.skuza.vodka")],
+        Kind::Vodka => vec![("LOCALAPPDATA", "app.skuza.vodka"), ("APPDATA", "app.skuza.vodka")],
+        Kind::Tequila => vec![("LOCALAPPDATA", "app.tequila.launcher"), ("APPDATA", "app.tequila.launcher")],
         Kind::LarpMoreBetter => vec![("LOCALAPPDATA", "larp-epoch3-frontier")],
         _ => vec![],
     };
@@ -782,7 +800,7 @@ pub fn scan(bases: &[PathBuf]) -> Vec<Build> {
             }
         }
     }
-    let order = |k: Kind| [Kind::LarpCity, Kind::Vodka, Kind::Kelvaroq, Kind::LarpMoreBetter, Kind::Custom].iter().position(|x| *x == k);
+    let order = |k: Kind| [Kind::LarpCity, Kind::Vodka, Kind::Tequila, Kind::Kelvaroq, Kind::LarpMoreBetter, Kind::Custom].iter().position(|x| *x == k);
     out.sort_by(|a, b| (order(a.kind), &a.dir).cmp(&(order(b.kind), &b.dir)));
     out
 }
@@ -1435,7 +1453,7 @@ mod tests {
 
         assert!(user_data(Kind::Kelvaroq, &[Kind::Kelvaroq]).is_empty());
         assert_eq!(user_data(Kind::Kelvaroq, &[Kind::Vodka]).len(), 2);
-        assert_eq!(user_data(Kind::Vodka, &[Kind::LarpCity]), [("LOCALAPPDATA", "app.skuza.vodka")]);
+        assert_eq!(user_data(Kind::Vodka, &[Kind::LarpCity]), [("LOCALAPPDATA", "app.skuza.vodka"), ("APPDATA", "app.skuza.vodka")]);
         assert_eq!(user_data(Kind::LarpCity, &[Kind::Kelvaroq]), [("LOCALAPPDATA", "larp")]);
         assert!(user_data(Kind::LarpCity, &[Kind::Custom]).is_empty());
         assert!(within(Path::new("E:/b/LARP/x"), Path::new("E:\\B\\Larp")) && !within(Path::new("E:\\b\\Larp2"), Path::new("E:\\b\\Larp")));
@@ -1525,6 +1543,13 @@ mod tests {
         assert_eq!(b.installed(), None);
         put(&dir, ".vi-tools/installed.txt", "v0.1.1\n");
         assert_eq!(b.installed().as_deref(), Some("v0.1.1"));
+        // The link of a known project gives that build; another project's folder with the same program stays custom.
+        let t = d.join("Builds").join("t");
+        put(&t, "tequila.exe", "");
+        put(&t, ".vi-tools/source.json", r#"{"name":"t","repo":"https://github.com/RecompDev/tequila"}"#);
+        assert_eq!(Build::open(&t).unwrap().kind, Kind::Tequila);
+        put(&t, ".vi-tools/source.json", r#"{"name":"t","repo":"https://github.com/someone/tequila"}"#);
+        assert_eq!(Build::open(&t).unwrap().kind, Kind::Custom);
         assert!((Kind::Custom.protected())("settings.ini") && !(Kind::Custom.protected())("bin/x.dll"));
         let _ = fs::remove_dir_all(&d);
     }
@@ -1549,7 +1574,7 @@ mod tests {
     #[ignore]
     fn live_sources() {
         let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
-        for k in [Kind::Vodka, Kind::Kelvaroq, Kind::LarpMoreBetter] {
+        for k in [Kind::Vodka, Kind::Tequila, Kind::Kelvaroq, Kind::LarpMoreBetter] {
             let (host, v) = fetch_releases(k.source(), &w).unwrap();
             let a = k.asset(&v[0]).expect("Windows zip");
             println!("{} from {host}: {} {} {:?}", k.name(), v[0].tag_name, a.name, a.digest);
