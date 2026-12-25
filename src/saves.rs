@@ -34,14 +34,30 @@ pub fn data_dir(b: &Build) -> Option<PathBuf> {
     match b.kind {
         Kind::Darner => local.map(|l| darner_home(&l.join("darner"), std::env::var_os("DARNER_HOME")).join("data")),
         Kind::Kelvaroq | Kind::Coroq => local.map(|l| l.join(b.kind.name()).join("data")),
+        Kind::Vodka | Kind::Tequila => {
+            let appdata = std::env::var_os("APPDATA").map(PathBuf::from)?;
+            Some(launcher_data(&b.dir, &appdata.join(if b.kind == Kind::Vodka { "app.skuza.vodka" } else { "app.tequila.launcher" }), &local?.join("larp").join("data")))
+        }
         _ if b.dir.join("data").is_dir() => Some(b.dir.join("data")),
         Kind::Custom => None,
-        // A portable one makes its data folder at the first start; else the launcher's profile holds it.
-        Kind::Tequila if ["tequila-portable.txt", "vodka-portable.txt", "launcher-config.json"].iter().any(|f| b.dir.join(f).is_file()) => Some(b.dir.join("data")),
-        Kind::Tequila => std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("app.tequila.launcher").join("data")),
-        // larp and its forks, Vodka's setup install among them.
+        // larp and its forks.
         _ => local.map(|l| l.join("larp").join("data")),
     }
+}
+
+/// Where the launcher of Vodka or Tequila has the game keep its data: the folder in its launcher-config.json,
+/// which lies beside a portable launcher, else in its `profile` folder (VODKA-Setup.exe's install). Without a
+/// config the data folder beside the program, the profile's, or `larp`, where vodka.exe started alone puts it.
+fn launcher_data(dir: &Path, profile: &Path, larp: &Path) -> PathBuf {
+    const CONFIG: &str = "launcher-config.json";
+    let portable = ["tequila-portable.txt", "vodka-portable.txt", CONFIG].iter().any(|f| dir.join(f).is_file());
+    let base = if portable { dir } else { profile };
+    let set = fs::read(base.join(CONFIG)).ok().and_then(|j| Some(PathBuf::from(serde_json::from_slice::<serde_json::Value>(&j).ok()?["paths"]["dataDir"].as_str()?)));
+    if let Some(d) = set.filter(|d| d.is_absolute()) {
+        return d;
+    }
+    let own = base.join("data");
+    [dir.join("data"), own.clone(), larp.to_path_buf()].into_iter().find(|d| d.is_dir()).unwrap_or(own)
 }
 
 /// Darner's folder: the one set in Windows, else the one picked in its F1 menu (folders.txt in the default folder), else the default.
@@ -209,6 +225,34 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_data_of_vodkas_launcher() {
+        let d = std::env::temp_dir().join(format!("vi-tools-launcher-data-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let (dir, profile, larp) = (d.join("VODKA"), d.join("app.skuza.vodka"), d.join("larp").join("data"));
+        fs::create_dir_all(&dir).unwrap();
+        let at = || launcher_data(&dir, &profile, &larp);
+        assert_eq!(at(), profile.join("data"));
+        fs::create_dir_all(&larp).unwrap();
+        assert_eq!(at(), larp);
+        fs::create_dir_all(profile.join("data")).unwrap();
+        assert_eq!(at(), profile.join("data"));
+        // The setup install's launcher was given another folder.
+        let config = |p: &Path, data: &Path| fs::write(p.join("launcher-config.json"), serde_json::json!({ "paths": { "dataDir": data } }).to_string()).unwrap();
+        config(&profile, &d.join("My saves"));
+        assert_eq!(at(), d.join("My saves"));
+        config(&profile, Path::new("data"));
+        assert_eq!(at(), profile.join("data"));
+        // Portable: only the config beside the launcher counts.
+        fs::write(dir.join("vodka-portable.txt"), "").unwrap();
+        config(&profile, &d.join("My saves"));
+        fs::remove_dir_all(&larp).unwrap();
+        assert_eq!(at(), dir.join("data"));
+        config(&dir, &d.join("Mine"));
+        assert_eq!(at(), d.join("Mine"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn copies_backs_up_and_restores() {
         let d = std::env::temp_dir().join(format!("vi-tools-saves-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
@@ -220,7 +264,7 @@ mod tests {
             fs::write(p, t).unwrap();
             fs::write(root(b).join("settings.ini"), b).unwrap();
         }
-        let builds = [Build::fixed(Kind::Vodka, d.join("A")), Build::fixed(Kind::LarpMoreBetter, d.join("B"))];
+        let builds = [Build::fixed(Kind::LarpCity, d.join("A")), Build::fixed(Kind::LarpMoreBetter, d.join("B"))];
         let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
         let s = read(&builds);
         assert_eq!((s[0].files, s[0].containers), (1, 1));
