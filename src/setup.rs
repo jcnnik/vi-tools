@@ -1,0 +1,190 @@
+//! The first steps of a new player: where the game files are, and a build from nothing into
+//! Builds\<name>, with the game folder already filled in. VI Tools never downloads the game.
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::builds::{self, Build, Kind};
+use crate::install::{self, Release, GAME_EXE};
+use crate::mods;
+use crate::task::{Worker, R};
+
+/// The builds Setup offers. Vodka comes last: it only installs from a zip the player has.
+pub const OFFERED: [Kind; 3] = [Kind::Tequila, Kind::LarpMoreBetter, Kind::Vodka];
+
+/// Vodka's last release. Its own release pages are gone.
+pub const VODKA_LAST: &str = "0.9.2";
+/// The official vodka-win64.zip of 0.9.2, and vodka-win64-0.9.2.zip, the same files packed again (its
+/// vodka.exe and vodka-launcher.exe are the official ones).
+const VODKA_SHA256: [&str; 2] = ["8661734d7297ecf32f295c882f81f193d0ed5b208aa2a840608133d46a92fb3c", "a2c2f02d3fe6fe544f89b81024810ac6e3047a756909850145d096e817c22150"];
+
+/// The game folder in `d`: `d` itself or a folder right below it.
+pub fn game_in(d: &Path) -> Option<PathBuf> {
+    let has = |p: &Path| p.join(GAME_EXE).is_file();
+    if has(d) {
+        return Some(d.to_path_buf());
+    }
+    fs::read_dir(d).ok()?.flatten().map(|e| e.path()).find(|p| has(p))
+}
+
+/// The folder chosen before, else one beside the builds, else one an installed build already uses.
+pub fn find_game(bases: &[PathBuf], found: &[Build]) -> Option<PathBuf> {
+    let used = |b: &Build| {
+        let json = fs::read(b.dir.join("launcher-config.json")).ok().and_then(|t| serde_json::from_slice::<serde_json::Value>(&t).ok());
+        json.and_then(|v| v["paths"]["gameDir"].as_str().map(str::to_string)).unwrap_or_else(|| install::game_dir(&b.dir).0)
+    };
+    remembered()
+        .or_else(|| bases.iter().find_map(|d| game_in(d)))
+        .or_else(|| found.iter().map(used).map(PathBuf::from).find(|p| p.join(GAME_EXE).is_file()))
+}
+
+fn memory() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("vi-tools").join("game-dir.txt"))
+}
+
+/// The game folder chosen in an earlier session, while the game is still there.
+pub fn remembered() -> Option<PathBuf> {
+    let d = PathBuf::from(fs::read_to_string(memory()?).ok()?.trim());
+    d.join(GAME_EXE).is_file().then_some(d)
+}
+
+pub fn remember(game: &Path) -> R<()> {
+    let f = memory().ok_or("LOCALAPPDATA is not set")?;
+    fs::create_dir_all(f.parent().unwrap())?;
+    Ok(fs::write(f, game.display().to_string())?)
+}
+
+/// Tells a fresh build where the game is. False when its launcher has a profile of its own already.
+fn set_game(b: &Build, game: &Path) -> R<bool> {
+    let (exe, profile) = match b.kind {
+        // Its launcher takes game-dir.txt over into lmb.toml at the first start.
+        Kind::LarpMoreBetter => return install::set_game_dir(&b.dir, &game.display().to_string()).map(|_| true),
+        Kind::Tequila => ("tequila.exe", "app.tequila.launcher"),
+        Kind::Vodka => ("vodka.exe", "app.skuza.vodka"),
+        _ => return Ok(false),
+    };
+    // A launcher-config.json beside the launcher makes it portable: it would no longer see an older profile and its saves.
+    const FILE: &str = "launcher-config.json";
+    let older = std::env::var_os("APPDATA").is_some_and(|a| Path::new(&a).join(profile).join(FILE).is_file());
+    if older || b.dir.join(FILE).exists() {
+        return Ok(false);
+    }
+    let bindings = Some(game.join("bindings.ini")).filter(|p| p.is_file()).unwrap_or_default();
+    let config = serde_json::json!({ "paths": {
+        "gameDir": game, "larpExe": b.dir.join(exe), "dataDir": b.dir.join("data"), "cacheDir": b.dir.join("cache"), "bindings": bindings,
+    }});
+    fs::write(b.dir.join(FILE), serde_json::to_vec_pretty(&config)?)?;
+    Ok(true)
+}
+
+/// Installs `kind` into `builds_dir`\<name>: its newest release, or for Vodka the player's `zip`.
+pub fn install(kind: Kind, builds_dir: &Path, game: &Path, zip: Option<&Path>, kerosene: Option<&Release>, w: &Worker) -> R<String> {
+    let dir = builds_dir.join(kind.name());
+    if dir.exists() && fs::read_dir(&dir)?.next().is_some() {
+        return Err(format!("{} exists already and is not empty", dir.display()).into());
+    }
+    let b = Build::fixed(kind, dir);
+    let done = match zip {
+        Some(z) => from_zip(&b, z, w),
+        None => newest(&b, w),
+    };
+    if let Err(e) = done {
+        // The folder was missing or empty before: nothing of the player's is in it.
+        let _ = fs::remove_dir_all(&b.dir);
+        return Err(e);
+    }
+    let mut notes = Vec::new();
+    match set_game(&b, game) {
+        Ok(true) => w.ok(format!("{}: game folder set to {}.", b.name(), game.display())),
+        Ok(false) => w.log(format!("{}: its launcher keeps the settings it already has.", b.name())),
+        Err(e) => notes.push(format!("choose the game folder in its launcher ({e})")),
+    }
+    if let Some(rel) = kerosene {
+        if let Err(e) = mods::install(rel, &mods::targets(std::slice::from_ref(&b)), w) {
+            notes.push(e.to_string());
+        }
+    }
+    let mut s = format!("{} is installed. Open its launcher for the first start", b.name());
+    for n in notes {
+        s.push_str(&format!("; {n}"));
+    }
+    Ok(s)
+}
+
+fn newest(b: &Build, w: &Worker) -> R<String> {
+    let (_, list) = builds::fetch_releases(b.source(), w)?;
+    let rel = list
+        .iter()
+        .find(|r| !r.prerelease && b.asset(r).is_some())
+        .or_else(|| list.iter().find(|r| b.asset(r).is_some()))
+        .ok_or(format!("{} has no release with a Windows package", b.name()))?;
+    builds::install(b, rel, w)
+}
+
+fn from_zip(b: &Build, zip: &Path, w: &Worker) -> R<String> {
+    if !VODKA_SHA256.contains(&install::sha256_file(zip)?.as_str()) {
+        return Err(format!("{} is not the vodka-win64.zip of {VODKA_LAST} (its SHA-256 differs): not installed", zip.display()).into());
+    }
+    w.ok(format!("Vodka {VODKA_LAST}: SHA-256 verified."));
+    builds::install_zip(b, zip, VODKA_LAST, w)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("vi-tools-setup-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("Game")).unwrap();
+        fs::write(d.join("Game").join(GAME_EXE), "").unwrap();
+        d
+    }
+
+    #[test]
+    fn finds_the_game_beside_and_below() {
+        let d = tmp("find");
+        assert_eq!(game_in(&d), Some(d.join("Game")));
+        assert_eq!(game_in(&d.join("Game")), Some(d.join("Game")));
+        assert_eq!(game_in(&d.join("missing")), None);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn refuses_a_wrong_zip_and_used_folders() {
+        let d = tmp("zip");
+        let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
+        let (zip, builds) = (d.join("vodka.zip"), d.join("Builds"));
+        fs::write(&zip, "not vodka").unwrap();
+        assert!(install(Kind::Vodka, &builds, &d.join("Game"), Some(&zip), None, &w).is_err());
+        assert!(!builds.join("Vodka").exists());
+        fs::create_dir_all(builds.join("Vodka")).unwrap();
+        fs::write(builds.join("Vodka").join("mine.txt"), "mine").unwrap();
+        assert!(install(Kind::Vodka, &builds, &d.join("Game"), Some(&zip), None, &w).is_err());
+        assert!(builds.join("Vodka").join("mine.txt").is_file());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Live: every offered build from nothing, Vodka from the zip in VODKA_ZIP. Run it with LOCALAPPDATA and APPDATA set to an empty folder.
+    #[test]
+    #[ignore]
+    fn live_setup() {
+        let d = tmp("live");
+        let (builds, game) = (d.join("Builds"), d.join("Game"));
+        let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
+        let (_, list) = builds::fetch_releases(mods::source(), &w).unwrap();
+        let kerosene = list.iter().find(|r| mods::asset(r).is_some());
+        let zip = std::env::var_os("VODKA_ZIP").map(PathBuf::from);
+        for k in OFFERED {
+            let z = zip.as_deref().filter(|_| k == Kind::Vodka);
+            if k == Kind::Vodka && z.is_none() {
+                continue;
+            }
+            println!("{}", install(k, &builds, &game, z, kerosene, &w).unwrap());
+            let b = Build::open(&builds.join(k.name())).unwrap();
+            assert!(b.kind == k && b.installed().is_some() && !b.starts().is_empty());
+            assert!(b.dir.join("mods").join("Kerosene.asi").is_file());
+            assert_eq!(find_game(&[], &[b]), Some(game.clone()));
+        }
+        println!("{}", d.display());
+    }
+}

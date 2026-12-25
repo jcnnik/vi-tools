@@ -118,6 +118,11 @@ impl Kind {
         }
     }
 
+    /// No more releases: Vodka's repository is blocked on GitHub (DMCA, 2026-12-22) and its mirror is gone.
+    pub fn discontinued(self) -> bool {
+        self == Kind::Vodka
+    }
+
     pub fn source(self) -> Source {
         match self {
             Kind::LarpCity => Source::of(&[("github.com", install::REPO), ("git.larpcity.xyz", install::REPO)]),
@@ -202,8 +207,8 @@ impl Kind {
             Kind::Vodka => name == "vodka-win64.zip",
             Kind::Tequila => name == "tequila-win64.zip",
             Kind::Kelvaroq => name.ends_with("-windows-x64.zip"),
-            // 0.6: larp-more-better-v0.6.3-universal.zip; 0.7: LarpMoreBetter-0.7.0-hotfix1.zip (the -dropin one only patches a 0.7.0 folder).
-            Kind::LarpMoreBetter => name.ends_with("-universal.zip") || (name.starts_with("LarpMoreBetter-") && name.ends_with(".zip") && !name.ends_with("-dropin.zip")),
+            // 0.6: larp-more-better-v0.6.3-universal.zip; 0.7: LarpMoreBetter-0.7.0-hotfix1.zip (the ones with -dropin, as in LarpMoreBetter-0.8.1-dropin-from-0.8.0.zip, only patch the version before).
+            Kind::LarpMoreBetter => name.ends_with("-universal.zip") || (name.starts_with("LarpMoreBetter-") && name.ends_with(".zip") && !name.contains("-dropin")),
             Kind::LarpCity => false,
             Kind::Custom => windows_zip(name),
         };
@@ -950,21 +955,27 @@ pub fn install(b: &Build, rel: &Release, w: &Worker) -> R<String> {
         return Err(format!("{p} is running: close it first").into());
     }
     let zip_path = fetch_zip(b, rel, w)?;
+    install_zip(b, &zip_path, &rel.tag_name, w)
+}
+
+/// Unpacks a checked zip of version `tag` into the build's folder.
+pub fn install_zip(b: &Build, zip_path: &Path, tag: &str, w: &Worker) -> R<String> {
     let state = b.dir.join(STATE);
+    fs::create_dir_all(&state)?;
 
     let from = b.installed().unwrap_or("unknown".into());
-    let mut backup = b.backups().join(format!("{from}_to_{}", rel.tag_name));
+    let mut backup = b.backups().join(format!("{from}_to_{}", tag));
     for n in 2.. {
         if !backup.exists() {
             break;
         }
-        backup = b.backups().join(format!("{from}_to_{}_{n}", rel.tag_name));
+        backup = b.backups().join(format!("{from}_to_{}_{n}", tag));
     }
     w.log(format!("Unpacking {} into {} ...", zip_path.file_name().unwrap_or_default().to_string_lossy(), b.dir.display()));
-    let s = apply(&b.dir, &zip_path, b.kind, &backup, w)?;
-    fs::write(state.join(VERSION_FILE), &rel.tag_name)?;
+    let s = apply(&b.dir, zip_path, b.kind, &backup, w)?;
+    fs::write(state.join(VERSION_FILE), tag)?;
     // The journal names versions as installed() reads them, which a rollback compares with.
-    let to = b.installed().unwrap_or(rel.tag_name.clone());
+    let to = b.installed().unwrap_or(tag.to_string());
     install::write_journal(&backup, &from, &to, true, &s.added)?;
     install::prune_backups(&b.backups());
 
@@ -975,9 +986,9 @@ pub fn install(b: &Build, rel: &Release, w: &Worker) -> R<String> {
             let _ = fs::remove_file(p);
         }
     }
-    w.ok(format!("{} {} installed: {} added, {} replaced, {} outdated removed, {} of yours kept.", b.name(), rel.tag_name, s.added.len(), s.replaced, s.removed, s.kept));
+    w.ok(format!("{} {} installed: {} added, {} replaced, {} outdated removed, {} of yours kept.", b.name(), tag, s.added.len(), s.replaced, s.removed, s.kept));
     w.log(format!("Backup for a rollback: {}", backup.display()));
-    Ok(format!("{} {} installed", b.name(), rel.tag_name))
+    Ok(format!("{} {} installed", b.name(), tag))
 }
 
 #[derive(Default)]
@@ -1329,8 +1340,9 @@ mod tests {
         let digest = format!("sha256:{}", install::sha256_file(&zip_path).unwrap());
         let url = format!("https://github.com/larp-more-better/larp-more-better/releases/download/v0.7.0-hotfix1/{name}");
         let dropin = Asset { name: "LarpMoreBetter-0.7.0-hotfix1-dropin.zip".into(), size: 1, browser_download_url: url.clone(), digest: None };
+        let dropin_from = Asset { name: "LarpMoreBetter-0.7.0-hotfix1-dropin-from-0.7.0.zip".into(), ..dropin.clone() };
         let asset = Asset { name: name.into(), size: fs::metadata(&zip_path).unwrap().len(), browser_download_url: url, digest: Some(digest) };
-        let rel = Release { tag_name: "v0.7.0-hotfix1".into(), name: None, prerelease: true, draft: false, published_at: None, body: None, assets: vec![dropin, asset] };
+        let rel = Release { tag_name: "v0.7.0-hotfix1".into(), name: None, prerelease: true, draft: false, published_at: None, body: None, assets: vec![dropin, dropin_from, asset] };
         assert_eq!(Kind::LarpMoreBetter.asset(&rel).map(|a| a.name.as_str()), Some(name));
         let b = Build::fixed(Kind::LarpMoreBetter, root.clone());
         let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());

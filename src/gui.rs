@@ -19,6 +19,7 @@ use crate::install::{self, Gpu, Host, Release};
 use crate::mods;
 use crate::nv::{self, Change, Gsync};
 use crate::saves::{self, Saves};
+use crate::setup;
 use crate::task::{Event, Level, Question, Worker, R};
 use crate::update;
 
@@ -505,6 +506,12 @@ enum Action {
     /// Opens (Some) or closes the dialog that adds a build.
     AddOpen(bool),
     AddGo,
+    /// Opens the Setup page.
+    Setup,
+    PickGame,
+    /// Installs a build from nothing; Vodka asks for its zip.
+    SetupInstall(Kind),
+    SetupKerosene(bool),
     FgApply,
     FgRevert,
     SetGen(Gen),
@@ -560,6 +567,11 @@ struct App {
     /// The Install dialog's "fresh folder" box.
     fresh: bool,
     ask: Option<Ask>,
+    /// The folder with the game files, for new builds.
+    game_files: Option<PathBuf>,
+    /// The Setup page is open (it always is without builds), and its Kerosene box.
+    setup: bool,
+    setup_kerosene: bool,
     /// The "add a build" dialog while open: the repository link and the name typed.
     add: Option<(String, String)>,
     /// LarpCity's folder: its pages work on it.
@@ -640,6 +652,9 @@ impl App {
             announced: 0,
             fresh: false,
             ask: None,
+            game_files: None,
+            setup: false,
+            setup_kerosene: false,
             add: None,
             root: None,
             root_input: String::new(),
@@ -676,6 +691,8 @@ impl App {
             confirm_rollback: false,
             about: false,
         };
+        // Setup puts Builds beside the game files: look there too when they are not beside VI Tools.
+        app.bases.extend(setup::remembered().and_then(|g| g.parent().map(Path::to_path_buf)));
         update::remove_old_version();
         // OptiScaler's dxgi.dll and MFG Unlocker's winmm.dll are proxies of system DLLs: next to this
         // exe Windows would load them into VI Tools too (it imports dxgi.dll itself).
@@ -702,6 +719,8 @@ impl App {
         if matches!(self.tab, Tab::Build(_)) || (self.tab.larp() && self.root.is_none()) {
             self.tab = Tab::Library;
         }
+        let found: Vec<Build> = self.builds.iter().map(|v| v.b.clone()).collect();
+        self.game_files = setup::find_game(&self.bases, &found);
         self.load_covers();
         self.check_all();
         self.check_releases();
@@ -712,7 +731,13 @@ impl App {
         let mut dirs = self.bases.clone();
         dirs.extend(self.builds.iter().filter_map(|v| fgfix::read_text(&v.b.dir.join("game-dir.txt"))).map(|t| PathBuf::from(t.trim())));
         dirs.extend(self.root.as_ref().map(|r| PathBuf::from(install::game_dir(r).0)));
-        let kinds: Vec<Kind> = self.builds.iter().map(|v| v.b.kind).collect();
+        dirs.extend(self.game_files.clone());
+        let mut kinds = setup::OFFERED.to_vec();
+        for v in &self.builds {
+            if !kinds.contains(&v.b.kind) {
+                kinds.push(v.b.kind);
+            }
+        }
         self.w.spawn_quiet(move |w| w.send(Event::Covers(covers::load(&dirs, &kinds))));
     }
 
@@ -744,6 +769,9 @@ impl App {
             // An update waits for a click: orange, as everywhere.
             let tone = if offer.as_ref().is_some_and(|(_, pre)| !pre) { Tone::Warn } else { tone };
             return (tone, text, offer);
+        }
+        if v.b.kind.discontinued() {
+            return (Tone::Quiet, "Discontinued, no more updates".into(), None);
         }
         let (tone, text, offer) = standing(v.installed.as_deref(), &v.releases, "Unreachable");
         (tone, text, offer.map(|(r, pre)| (r.clone(), pre)))
@@ -890,7 +918,7 @@ impl App {
             self.releases_err = None;
             self.w.spawn_quiet(|w| w.send(Event::Releases(install::fetch_releases(w))));
         }
-        for v in self.builds.iter_mut().filter(|v| v.b.kind != Kind::LarpCity) {
+        for v in self.builds.iter_mut().filter(|v| v.b.kind != Kind::LarpCity && !v.b.kind.discontinued()) {
             v.releases = None;
             let (dir, src) = (v.b.dir.clone(), v.b.source());
             self.w.spawn_quiet(move |w| w.send(Event::BuildReleases(dir, builds::fetch_releases(src, w))));
@@ -999,6 +1027,10 @@ impl App {
                 }
                 Event::Done(label, r) => {
                     self.busy = None;
+                    if r.is_ok() && (label == "Setup" || label == "Add build") {
+                        self.setup = false;
+                        self.tab = Tab::Library;
+                    }
                     match r {
                         Ok(s) => self.log(Level::Ok, format!("{label}: {s}")),
                         Err(e) => {
@@ -1006,7 +1038,7 @@ impl App {
                             self.log_open = true;
                         }
                     }
-                    if label == "Add build" || label == "Uninstall" {
+                    if label == "Add build" || label == "Setup" || label == "Uninstall" {
                         self.rescan();
                     }
                     self.check_all();
@@ -1106,7 +1138,42 @@ impl App {
 
     fn run(&mut self, a: Action) {
         match a {
-            Action::Tab(t) => self.tab = t,
+            Action::Tab(t) => {
+                self.tab = t;
+                self.setup = false;
+            }
+            Action::Setup => self.setup = true,
+            Action::SetupKerosene(on) => self.setup_kerosene = on,
+            Action::PickGame => {
+                let Some(d) = pick_folder() else { return };
+                let Some(game) = setup::game_in(&d) else {
+                    self.log(Level::Error, format!("No {} in {} or the folders in it.", install::GAME_EXE, d.display()));
+                    return;
+                };
+                if let Err(e) = setup::remember(&game) {
+                    self.log(Level::Warn, format!("The game folder is only kept until VI Tools closes: {e}"));
+                }
+                self.log(Level::Ok, format!("Game files: {}", game.display()));
+                self.game_files = Some(game);
+                self.load_covers();
+            }
+            Action::SetupInstall(kind) => {
+                let Some(game) = self.game_files.clone() else { return };
+                let zip = if kind.discontinued() {
+                    let Some(z) = pick_zip() else { return };
+                    Some(z)
+                } else {
+                    None
+                };
+                if let Err(e) = setup::remember(&game) {
+                    self.log(Level::Warn, format!("The game folder could not be remembered: {e}"));
+                }
+                let dir = self.builds_dir();
+                self.bases.extend(dir.parent().map(Path::to_path_buf).filter(|d| !self.bases.contains(d)));
+                let kerosene = self.kerosene_newest().filter(|_| self.setup_kerosene).cloned();
+                self.busy = Some(format!("Installing {}", kind.name()));
+                self.w.spawn("Setup", move |w| setup::install(kind, &dir, &game, zip.as_deref(), kerosene.as_ref(), w));
+            }
             Action::CheckAll => {
                 self.check_all();
                 self.check_releases();
@@ -1392,26 +1459,26 @@ impl App {
         });
         ui.add_space(18.0);
         let updates = self.builds.iter().filter(|v| self.build_standing(v).0 == Tone::Warn).count();
-        nav_item(ui, act, Tab::Library, "Library", self.tab == Tab::Library, (updates > 0).then_some(Tone::Warn), 12);
+        nav_item(ui, act, Tab::Library, "Library", !self.setup && self.tab == Tab::Library, (updates > 0).then_some(Tone::Warn), 12);
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("BUILDS").font(medium(11.0)).color(FAINT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let b = ui.add_enabled(self.busy.is_none(), ghost("+ Add").small()).on_hover_text("Add a build from a repository link");
+                let b = ui.add_enabled(self.busy.is_none(), ghost("+ Add").small()).on_hover_text("Install another build");
                 if b.clicked() {
-                    act.push(Action::AddOpen(true));
+                    act.push(Action::Setup);
                 }
             });
         });
         for (i, v) in self.builds.iter().enumerate() {
             let tone = Some(self.build_standing(v).0);
             if v.b.kind != Kind::LarpCity {
-                nav_item(ui, act, Tab::Build(i), v.b.name(), self.tab == Tab::Build(i), tone, 12);
+                nav_item(ui, act, Tab::Build(i), v.b.name(), !self.setup && self.tab == Tab::Build(i), tone, 12);
                 continue;
             }
             // LarpCity has pages of its own: shown below it while one is open.
             let tone = if [self.nv_state().0, self.fg_state().0, self.game_state().0].iter().any(|t| matches!(t, Tone::Warn | Tone::Bad)) { Some(Tone::Warn) } else { tone };
-            nav_item(ui, act, Tab::Overview, v.b.name(), self.tab == Tab::Overview, tone, 12);
+            nav_item(ui, act, Tab::Overview, v.b.name(), !self.setup && self.tab == Tab::Overview, tone, 12);
             if self.tab.larp() {
                 for (t, name, tone) in [
                     (Tab::Releases, "Releases", self.version_state().0),
@@ -1419,7 +1486,7 @@ impl App {
                     (Tab::Framegen, "Frame generation", self.fg_state().0),
                     (Tab::Game, "Game", self.game_state().0),
                 ] {
-                    nav_item(ui, act, t, name, self.tab == t, Some(tone), 26);
+                    nav_item(ui, act, t, name, !self.setup && self.tab == t, Some(tone), 26);
                 }
             }
         }
@@ -1427,10 +1494,10 @@ impl App {
             ui.label(RichText::new("None found").size(12.5).color(FAINT));
         }
         nav_heading(ui, "Mods");
-        nav_item(ui, act, Tab::Mods, mods::NAME, self.tab == Tab::Mods, Some(self.mods_tone()), 12);
+        nav_item(ui, act, Tab::Mods, mods::NAME, !self.setup && self.tab == Tab::Mods, Some(self.mods_tone()), 12);
         nav_heading(ui, "Data");
         let behind = self.saves.iter().any(|s| self.saves_state(s).0 == Tone::Warn);
-        nav_item(ui, act, Tab::Saves, "Saves", self.tab == Tab::Saves, Some(if behind { Tone::Warn } else { Tone::Good }), 12);
+        nav_item(ui, act, Tab::Saves, "Saves", !self.setup && self.tab == Tab::Saves, Some(if behind { Tone::Warn } else { Tone::Good }), 12);
     }
 
     /// The bottom of the sidebar: on LarpCity's pages its installed version and update, as OpenMouse's card.
@@ -2133,7 +2200,8 @@ impl App {
         let parent = self.builds.iter().filter_map(|v| v.b.dir.parent()).find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Builds")));
         match parent.or(self.builds.first().and_then(|v| v.b.dir.parent())) {
             Some(p) => p.to_path_buf(),
-            None => self.bases.first().map_or_else(|| PathBuf::from("Builds"), |b| b.join("Builds")),
+            // The first build: beside the game files.
+            None => self.game_files.as_deref().and_then(Path::parent).or(self.bases.first().map(PathBuf::as_path)).map_or_else(|| PathBuf::from("Builds"), |b| b.join("Builds")),
         }
     }
 
@@ -2185,19 +2253,89 @@ impl App {
         }
     }
 
-    fn pick_base(&mut self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
-        page_title(ui, "Choose your builds folder", "The folder that holds your builds (LarpCity, Vodka, Tequila, Kelvaroq, larp-more-better), or a Builds folder inside it. Next time, put vi-tools.exe in it and it opens right away.");
+    /// Setup: the game files, then the builds to choose from. The first page of a new player, later behind "+ Add".
+    fn setup_page(&self, ui: &mut egui::Ui, act: &mut Vec<Action>) {
+        let first = self.builds.is_empty();
+        let idle = self.busy.is_none();
+        page_title(ui, if first { "Set up GTA VI" } else { "Add a build" }, if first { "Two steps: your game files, then a build to play them with." } else { "" });
+        section(ui, "1. Game files");
         card(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let w = (ui.available_width() - 190.0).max(240.0);
-                ui.add(egui::TextEdit::singleline(&mut self.root_input).font(mono(12.5)).hint_text("E:\\GTA-VI").desired_width(w).margin(Margin::symmetric(10, 7)));
-                if cfg!(windows) && ui.add(secondary("Browse")).clicked() {
-                    act.push(Action::PickRoot);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let b = if self.game_files.is_some() { secondary("Change") } else { primary("Choose folder") };
+                    if ui.add_enabled(idle, b).clicked() {
+                        act.push(Action::PickGame);
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| match &self.game_files {
+                        Some(g) => {
+                            pill(ui, Tone::Good, "Found");
+                            let t = g.display().to_string();
+                            ui.add(egui::Label::new(RichText::new(&t).font(mono(12.0)).color(TEXT)).truncate()).on_hover_text(&t);
+                        }
+                        None => todo_note(ui, &format!("Not found. Choose the folder with {}.", install::GAME_EXE)),
+                    });
+                });
+            });
+            if self.game_files.is_none() {
+                ui.label(RichText::new("VI Tools does not download the game: you need your own files.").size(12.0).color(FAINT));
+            }
+        });
+        ui.add_space(14.0);
+        section(ui, "2. Build");
+        for kind in setup::OFFERED {
+            self.setup_row(ui, act, kind, idle);
+            ui.add_space(2.0);
+        }
+        let mut on = self.setup_kerosene;
+        if ui.add_enabled(idle && self.kerosene_newest().is_some(), egui::Checkbox::new(&mut on, "Install the Kerosene mod menu too")).changed() {
+            act.push(Action::SetupKerosene(on));
+        }
+        if self.game_files.is_some() || !first {
+            ui.label(RichText::new(format!("Builds go into {}.", self.builds_dir().display())).size(12.0).color(FAINT));
+        }
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(idle, secondary("Other build by link")).clicked() {
+                act.push(Action::AddOpen(true));
+            }
+            if first && ui.add_enabled(idle, secondary("I already have builds")).on_hover_text("Choose the folder that holds them, or the one with a Builds folder in it").clicked() {
+                act.push(Action::PickRoot);
+            }
+        });
+    }
+
+    fn setup_row(&self, ui: &mut egui::Ui, act: &mut Vec<Action>, kind: Kind, idle: bool) {
+        const HEIGHT: f32 = 72.0;
+        let have = self.builds.iter().any(|v| v.b.kind == kind);
+        Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, BORDER)).corner_radius(8).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.set_height(HEIGHT);
+                let wide = ui.available_width() > 600.0;
+                if wide {
+                    let (rect, _) = ui.allocate_exact_size(vec2(HEIGHT * 16.0 / 9.0, HEIGHT), egui::Sense::hover());
+                    self.cover(ui, &Build::fixed(kind, PathBuf::new()), rect, false, CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 });
                 }
-                if ui.add(primary("Open")).clicked() {
-                    act.push(Action::UseRoot);
-                }
+                ui.add_space(if wide { 10.0 } else { 18.0 });
+                ui.vertical(|ui| {
+                    ui.add_space(if kind.discontinued() { 15.0 } else { 26.0 });
+                    ui.label(RichText::new(kind.name()).font(semibold(15.0)).color(TEXT));
+                    if kind.discontinued() {
+                        ui.label(RichText::new(format!("Discontinued. Needs the zip of {}.", setup::VODKA_LAST)).size(12.0).color(MUTED));
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(16.0);
+                    if have {
+                        pill(ui, Tone::Good, "Installed");
+                        return;
+                    }
+                    let b = if kind.discontinued() { secondary("Choose zip") } else { primary("Install") };
+                    if ui.add_enabled(idle && self.game_files.is_some(), b.min_size(vec2(96.0, 32.0))).on_disabled_hover_text("Choose your game files first").clicked() {
+                        act.push(Action::SetupInstall(kind));
+                    }
+                });
             });
         });
     }
@@ -2361,6 +2499,10 @@ impl App {
                 ui.end_row();
             }
         });
+        let custom: Vec<&str> = self.builds.iter().filter(|v| v.b.kind == Kind::Custom).map(|v| v.b.name()).collect();
+        if !custom.is_empty() {
+            ui.label(RichText::new(format!("Not for {}: VI Tools does not know how builds added by link load mods.", custom.join(", "))).size(12.0).color(FAINT));
+        }
         let outdated = self.kerosene_outdated();
         if !outdated.is_empty() {
             ui.add_space(8.0);
@@ -2528,7 +2670,14 @@ impl App {
             ui.set_width(ui.available_width());
             Self::card_head(ui, "Version", tone, &text);
             ui.add_space(6.0);
-            rows(ui, "build_rows", &[("Installed", v.installed.clone().unwrap_or("none".into()), TEXT), ("Newest", self.newest_text(v), TEXT), ("Releases from", host, MUTED)]);
+            let installed = ("Installed", v.installed.clone().unwrap_or("none".into()), TEXT);
+            if v.b.kind.discontinued() {
+                rows(ui, "build_rows", &[installed]);
+                ui.add_space(4.0);
+                todo_note(ui, &format!("{} has been discontinued and will not receive updates. You can still play the installed version.", v.b.name()));
+            } else {
+                rows(ui, "build_rows", &[installed, ("Newest", self.newest_text(v), TEXT), ("Releases from", host, MUTED)]);
+            }
             if let Some(Err(e)) = &v.releases {
                 ui.colored_label(DANGER, e);
             }
@@ -2558,6 +2707,9 @@ impl App {
         self.nv_controls(ui, act, &v.b, &v.nv);
         ui.add_space(18.0);
         self.storage(ui, act, i);
+        if v.b.kind.discontinued() {
+            return;
+        }
         ui.add_space(18.0);
         section(ui, "Releases");
         let Some(Ok((host, list))) = &v.releases else {
@@ -3039,6 +3191,17 @@ fn gsync_text(g: Gsync) -> &'static str {
     }
 }
 
+/// The player's Vodka zip.
+#[cfg(windows)]
+fn pick_zip() -> Option<PathBuf> {
+    rfd::FileDialog::new().add_filter("Vodka 0.9.2", &["zip"]).pick_file()
+}
+
+#[cfg(not(windows))]
+fn pick_zip() -> Option<PathBuf> {
+    None
+}
+
 #[cfg(windows)]
 fn pick_folder() -> Option<PathBuf> {
     rfd::FileDialog::new().pick_folder()
@@ -3099,8 +3262,8 @@ impl eframe::App for App {
             .frame(Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).inner_margin(Margin::symmetric(20, 10)))
             .show(ui, |ui| self.status_bar(ui, &mut act));
         egui::CentralPanel::default().frame(Frame::new().fill(BG).inner_margin(Margin { left: 30, right: 30, top: 24, bottom: 16 })).show(ui, |ui| {
-            if self.builds.is_empty() {
-                self.pick_base(ui, &mut act);
+            if self.builds.is_empty() || self.setup {
+                egui::ScrollArea::vertical().id_salt("setup").auto_shrink([false, false]).show(ui, |ui| self.setup_page(ui, &mut act));
                 return;
             }
             if self.tab == Tab::Releases {

@@ -16,6 +16,7 @@ mod install;
 mod mods;
 mod nv;
 mod saves;
+mod setup;
 mod task;
 mod update;
 

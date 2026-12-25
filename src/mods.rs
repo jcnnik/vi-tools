@@ -1,5 +1,5 @@
-//! Kerosene (github.com/ACDevkit/Kerosene) in every build at once. For both larps and Vodka the
-//! release's own install.bat puts it in place, as Kerosene's update.bat does (loader, SDL3, second
+//! Kerosene (github.com/ACDevkit/Kerosene) in every build at once. For both larps, Vodka
+//! and Tequila the release's own install.bat puts it in place, as Kerosene's update.bat does (loader, SDL3, second
 //! copies, backups). Kerosene's installer does not know Kelvaroq, which loads ViceHook.dll from
 //! %LOCALAPPDATA%\Kelvaroq\mods (Kelvaroq's Mods page): there the files of the zip's mods folder are
 //! copied over, the player's own Kerosene files (settings, outfits, bookmarks) stay, as the zip has none.
@@ -41,8 +41,8 @@ impl Target {
 pub fn targets(builds: &[Build]) -> Vec<Target> {
     builds
         .iter()
-        // Kerosene knows the larps, Vodka and (by hand) Kelvaroq, not Tequila or the projects added by link.
-        .filter(|b| !matches!(b.kind, Kind::Custom | Kind::Tequila))
+        // Kerosene knows the larps, Vodka, Tequila (from 0.15.0 on) and (by hand) Kelvaroq, not the projects added by link.
+        .filter(|b| b.kind != Kind::Custom)
         .map(|b| {
             let mods = match b.kind {
                 Kind::Kelvaroq => std::env::var_os("LOCALAPPDATA").map_or_else(|| b.dir.join("mods"), |l| PathBuf::from(l).join("Kelvaroq").join("mods")),
@@ -219,22 +219,28 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// Live: the newest release through its install.bat into a folder that looks like Vodka's.
+    /// Live: the newest release through its install.bat into folders that look like Vodka's and Tequila's.
     #[test]
     #[ignore]
-    fn live_installer_into_vodka() {
+    fn live_installer() {
         let d = std::env::temp_dir().join(format!("vi-tools-kerosene-live-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        fs::write(d.join("vodka.exe"), "").unwrap();
+        let builds = [(Kind::Vodka, "vodka.exe"), (Kind::Tequila, "tequila.exe")].map(|(k, exe)| {
+            let dir = d.join(k.name());
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(exe), "").unwrap();
+            Build::fixed(k, dir)
+        });
         let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
         let (_, list) = builds::fetch_releases(source(), &w).unwrap();
         let rel = list.iter().find(|r| asset(r).is_some()).unwrap();
-        let t = targets(&[Build::fixed(Kind::Vodka, d.clone())]);
-        install(rel, &t, &w).unwrap();
-        let t = targets(&[Build::fixed(Kind::Vodka, d.clone())]);
-        assert_eq!(t[0].version.as_deref(), Some(rel.tag_name.trim_start_matches('v')));
-        assert!(d.join("mods").join("Kerosene.asi").is_file() && d.join("xinput1_4.dll").is_file());
+        install(rel, &targets(&builds), &w).unwrap();
+        let t = targets(&builds);
+        assert_eq!(t.len(), builds.len());
+        for t in t {
+            assert_eq!(t.version.as_deref(), Some(rel.tag_name.trim_start_matches('v')));
+            assert!(t.mods.join("Kerosene.asi").is_file() && t.build.dir.join("xinput1_4.dll").is_file());
+        }
         println!("{}", d.display());
     }
 
