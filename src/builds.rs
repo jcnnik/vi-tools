@@ -758,8 +758,16 @@ pub fn bases(args: &[String]) -> Vec<PathBuf> {
         v.extend(d.parent().map(Path::to_path_buf));
         v.push(d);
     }
-    v.extend(vodka_setup_dir().filter(|d| d.join("vodka.exe").is_file()));
+    let setup = vodka_setup_dir();
+    v.extend(setup.iter().filter(|d| d.join("vodka.exe").is_file()).cloned());
+    // VI Tools 0.14.0 put new builds beside Vodka's setup install, where nothing looked for them.
+    v.extend(setup.as_deref().and_then(Path::parent).map(stray).unwrap_or_default());
     v
+}
+
+/// The folders right below `dir` that VI Tools installed a build into.
+fn stray(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.join(STATE).is_dir() && Build::open(p).is_some()).collect()
 }
 
 /// What VODKA-Setup.exe notes below HKCU: InstallDir.
@@ -1489,6 +1497,17 @@ mod tests {
         assert_eq!(l.files, [d.join("Mine"), d.join("Old installs").join("Mine v1"), link.clone()]);
         println!("{}", uninstall(&b, &l).unwrap());
         assert!(!link.exists() && !d.join("Mine").exists() && !d.join("Old installs").exists() && d.join("Other/keep").is_file());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn finds_builds_beside_vodkas_setup_install() {
+        let d = tmp("stray");
+        put(&d, "Tequila/tequila.exe", "");
+        put(&d, "Tequila/.vi-tools/installed.txt", "v0.6.0");
+        put(&d, "Other/tequila.exe", "");
+        put(&d, "Else/.vi-tools/installed.txt", "v1");
+        assert_eq!(stray(&d), vec![d.join("Tequila")]);
         let _ = fs::remove_dir_all(&d);
     }
 

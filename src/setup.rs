@@ -37,6 +37,17 @@ pub fn find_game(bases: &[PathBuf], found: &[Build]) -> Option<PathBuf> {
         .or_else(|| found.iter().map(used).map(PathBuf::from).find(|p| p.join(GAME_EXE).is_file()))
 }
 
+/// Where a new build goes: beside the others if VI Tools looks there again, else into Builds beside
+/// the game files. An installer may have put a build elsewhere (Vodka's: %LOCALAPPDATA%).
+pub fn builds_dir(bases: &[PathBuf], found: &[Build], game: Option<&Path>) -> PathBuf {
+    let parents: Vec<&Path> = found.iter().filter_map(|b| b.dir.parent()).filter(|p| bases.iter().any(|b| b == p || b.join("Builds") == *p)).collect();
+    let named = parents.iter().find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Builds")));
+    match named.or(parents.first()) {
+        Some(p) => p.to_path_buf(),
+        None => game.and_then(Path::parent).or(bases.first().map(PathBuf::as_path)).map_or_else(|| PathBuf::from("Builds"), |b| b.join("Builds")),
+    }
+}
+
 fn memory() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("vi-tools").join("game-dir.txt"))
 }
@@ -147,6 +158,22 @@ mod tests {
         assert_eq!(game_in(&d.join("Game")), Some(d.join("Game")));
         assert_eq!(game_in(&d.join("missing")), None);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn puts_new_builds_where_they_are_found_again() {
+        let p = |s: &str| PathBuf::from(s);
+        let build = |d: &str| Build::fixed(Kind::Vodka, p(d));
+        let bases = [p("D:/Tools"), p("C:/Users/a/AppData/Local/VODKA")];
+        let game = p("D:/Games/GTA");
+        // Vodka's setup install: not beside it.
+        let setup = [build("C:/Users/a/AppData/Local/VODKA")];
+        assert_eq!(builds_dir(&bases, &setup, Some(&game)), p("D:/Games/Builds"));
+        assert_eq!(builds_dir(&bases, &setup, None), p("D:/Tools/Builds"));
+        assert_eq!(builds_dir(&bases, &[], Some(&game)), p("D:/Games/Builds"));
+        // Builds VI Tools found in a folder it searches: beside them.
+        assert_eq!(builds_dir(&bases, &[setup[0].clone(), build("D:/Tools/Vodka")], Some(&game)), p("D:/Tools"));
+        assert_eq!(builds_dir(&bases, &[build("D:/Tools/Vodka"), build("D:/Tools/Builds/B")], Some(&game)), p("D:/Tools/Builds"));
     }
 
     #[test]

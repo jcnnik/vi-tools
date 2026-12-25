@@ -1165,11 +1165,7 @@ impl App {
                 } else {
                     None
                 };
-                if let Err(e) = setup::remember(&game) {
-                    self.log(Level::Warn, format!("The game folder could not be remembered: {e}"));
-                }
-                let dir = self.builds_dir();
-                self.bases.extend(dir.parent().map(Path::to_path_buf).filter(|d| !self.bases.contains(d)));
+                let dir = self.use_builds_dir();
                 let kerosene = self.kerosene_newest().filter(|_| self.setup_kerosene).cloned();
                 self.busy = Some(format!("Installing {}", kind.name()));
                 self.w.spawn("Setup", move |w| setup::install(kind, &dir, &game, zip.as_deref(), kerosene.as_ref(), w));
@@ -1244,7 +1240,7 @@ impl App {
             Action::AddOpen(open) => self.add = open.then(Default::default),
             Action::AddGo => {
                 let Some((link, name)) = self.add.take() else { return };
-                let dir = self.builds_dir();
+                let dir = self.use_builds_dir();
                 self.busy = Some(format!("Adding {}", link.trim()));
                 self.w.spawn("Add build", move |w| builds::add(&dir, &name, &link, w));
             }
@@ -2195,14 +2191,20 @@ impl App {
         }
     }
 
-    /// Where an added build goes: the folder of the builds found (E:\GTA-VI\Builds), else Builds in the first base.
+    /// Where an added build goes (setup::builds_dir).
     fn builds_dir(&self) -> PathBuf {
-        let parent = self.builds.iter().filter_map(|v| v.b.dir.parent()).find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Builds")));
-        match parent.or(self.builds.first().and_then(|v| v.b.dir.parent())) {
-            Some(p) => p.to_path_buf(),
-            // The first build: beside the game files.
-            None => self.game_files.as_deref().and_then(Path::parent).or(self.bases.first().map(PathBuf::as_path)).map_or_else(|| PathBuf::from("Builds"), |b| b.join("Builds")),
+        let found: Vec<Build> = self.builds.iter().map(|v| v.b.clone()).collect();
+        setup::builds_dir(&self.bases, &found, self.game_files.as_deref())
+    }
+
+    /// `builds_dir` for an install: searched from now on, also after a restart.
+    fn use_builds_dir(&mut self) -> PathBuf {
+        if let Some(Err(e)) = self.game_files.as_deref().map(setup::remember) {
+            self.log(Level::Warn, format!("The game folder could not be remembered: {e}"));
         }
+        let dir = self.builds_dir();
+        self.bases.extend(dir.parent().map(Path::to_path_buf).filter(|d| !self.bases.contains(d)));
+        dir
     }
 
     /// The dialog behind the "+" of the sidebar: a repository link and a name.
