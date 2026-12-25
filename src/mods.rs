@@ -35,7 +35,7 @@ pub struct Target {
 
 impl Target {
     fn by_installer(&self) -> bool {
-        !matches!(self.build.kind, Kind::Kelvaroq | Kind::Darner)
+        !matches!(self.build.kind, Kind::Kelvaroq | Kind::Coroq | Kind::Darner)
     }
 }
 
@@ -43,11 +43,11 @@ pub fn targets(builds: &[Build]) -> Vec<Target> {
     builds
         .iter()
         // Kerosene knows the larps, Vodka, Tequila (from 0.15.0 on) (by hand) Kelvaroq and Darner, not the projects added by link.
-        // Coroq turns a mod on only in its own launcher, and Kerosene does not name it.
-        .filter(|b| !matches!(b.kind, Kind::Custom | Kind::Coroq))
+        // It does not name Coroq, which loads the same ViceHook.dll once the player turns it on in its Mods tab.
+        .filter(|b| b.kind != Kind::Custom)
         .map(|b| {
             let mods = match b.kind {
-                Kind::Kelvaroq | Kind::Darner => std::env::var_os("LOCALAPPDATA").map_or_else(|| b.dir.join("mods"), |l| PathBuf::from(l).join(b.kind.name()).join("mods")),
+                Kind::Kelvaroq | Kind::Coroq | Kind::Darner => std::env::var_os("LOCALAPPDATA").map_or_else(|| b.dir.join("mods"), |l| PathBuf::from(l).join(b.kind.name()).join("mods")),
                 _ => b.dir.join("mods"),
             };
             let version = fs::read_to_string(mods.join("Kerosene").join("version.txt")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -218,6 +218,8 @@ mod tests {
         assert_eq!(read(backup.join("mods/Kerosene.asi")), "old");
         let t = targets(&[Build::fixed(Kind::Vodka, d.join("Vodka"))]);
         assert_eq!((t[0].mods.clone(), t[0].version.clone()), (d.join("Vodka").join("mods"), None));
+        let t = targets(&[Build::fixed(Kind::Coroq, d.join("Coroq"))]);
+        assert!(t[0].mods.ends_with("Coroq/mods") && !t[0].by_installer());
         let _ = fs::remove_dir_all(&d);
     }
 

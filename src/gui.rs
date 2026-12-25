@@ -2594,7 +2594,7 @@ impl App {
             ui.label(RichText::new(format!("Not for {}: VI Tools does not know how builds added by link load mods.", custom.join(", "))).size(12.0).color(FAINT));
         }
         if self.builds.iter().any(|v| v.b.kind == Kind::Coroq) {
-            ui.label(RichText::new("Not for Coroq: Kerosene does not support it.").size(12.0).color(FAINT));
+            ui.label(RichText::new("Coroq loads it once you turn ViceHook.dll on: the game's page in its launcher, Mods tab. Kerosene does not officially support Coroq.").size(12.0).color(FAINT));
         }
         let outdated = self.kerosene_outdated();
         if !outdated.is_empty() {
@@ -2615,7 +2615,7 @@ impl App {
             }
         });
         ui.label(
-            RichText::new("Larp, Vodka and larp-more-better: the release's own install.bat puts Kerosene in place (loader, SDL3, second copies), and keeps what it replaces in Kerosene-backup. Kelvaroq: its installer does not know it, so VI Tools copies the mods folder into %LOCALAPPDATA%\\Kelvaroq\\mods, where Kelvaroq loads ViceHook.dll. Darner loads it the same way from %LOCALAPPDATA%\\darner\\mods. Your settings, outfits and bookmarks stay: the zip has none.")
+            RichText::new("Larp, Vodka and larp-more-better: the release's own install.bat puts Kerosene in place (loader, SDL3, second copies), and keeps what it replaces in Kerosene-backup. Kelvaroq: its installer does not know it, so VI Tools copies the mods folder into %LOCALAPPDATA%\\Kelvaroq\\mods, where Kelvaroq loads ViceHook.dll. Darner loads it the same way from %LOCALAPPDATA%\\darner\\mods, and Coroq from %LOCALAPPDATA%\\Coroq\\mods once ViceHook.dll is on in its Mods tab. Your settings, outfits and bookmarks stay: the zip has none.")
                 .size(12.0)
                 .color(FAINT),
         );
@@ -2633,7 +2633,7 @@ impl App {
 
     fn saves_state(&self, s: &Saves) -> (Tone, &'static str) {
         let Some(n) = self.saves_newest().map(|i| &self.saves[i]) else { return (Tone::Quiet, "No saves") };
-        let same = |s: &Saves| s.newest == n.newest && s.files == n.files;
+        let same = |s: &Saves| s.newest == n.newest;
         match s.newest {
             None => (Tone::Warn, "No saves"),
             _ if !same(s) => (Tone::Warn, "Older"),

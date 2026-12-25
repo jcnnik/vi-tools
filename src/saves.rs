@@ -18,7 +18,7 @@ pub struct Saves {
     pub build: Build,
     /// <data>\7952987A\saves
     pub dir: PathBuf,
-    /// The time of the newest file, None without saves.
+    /// The time of the newest saved game (without one, of the newest file), None without saves.
     pub newest: Option<SystemTime>,
     pub files: usize,
     /// Player, SARC0000 and so on.
@@ -55,7 +55,8 @@ pub fn read(builds: &[Build]) -> Vec<Saves> {
         .iter()
         .filter_map(|b| {
             let dir = data_dir(b)?.join("7952987A").join("saves");
-            let (mut newest, mut files, mut containers) = (None, 0, 0);
+            // A game writes its Player container at every start: only the saved games (SARC...) tell where the player got further.
+            let (mut newest, mut other, mut files, mut containers) = (None, None, 0, 0);
             let mut stack = vec![dir.clone()];
             while let Some(d) = stack.pop() {
                 for e in fs::read_dir(&d).into_iter().flatten().flatten() {
@@ -65,11 +66,13 @@ pub fn read(builds: &[Build]) -> Vec<Saves> {
                         stack.push(e.path());
                     } else {
                         files += 1;
-                        newest = newest.max(m.modified().ok());
+                        let game = e.path().strip_prefix(&dir).is_ok_and(|p| p.iter().any(|c| c.to_string_lossy().starts_with("SARC")));
+                        let time = if game { &mut newest } else { &mut other };
+                        *time = (*time).max(m.modified().ok());
                     }
                 }
             }
-            Some(Saves { build: b.clone(), backups: backups(&dir), dir, newest, files, containers })
+            Some(Saves { build: b.clone(), backups: backups(&dir), dir, newest: newest.or(other), files, containers })
         })
         .collect()
 }
@@ -131,9 +134,10 @@ pub fn sync(from: &Saves, to: &[Saves], w: &Worker) -> R<String> {
         prune(&t.dir);
         done.push(t.build.name());
     }
-    let mut s = format!("{}'s saves copied to {}", from.build.name(), if done.is_empty() { "no build".into() } else { done.join(", ") });
+    let s = format!("{}'s saves copied to {}", from.build.name(), if done.is_empty() { "no build".into() } else { done.join(", ") });
     if !skipped.is_empty() {
-        s.push_str(&format!(" (skipped, game running: {})", skipped.join(", ")));
+        // An error, so that nobody takes these builds for up to date.
+        return Err(format!("{s}, but not to {}: still running. Close it, its launcher too, and copy again", skipped.join(", ")).into());
     }
     Ok(s)
 }
@@ -232,6 +236,19 @@ mod tests {
         let s = read(&builds);
         assert_eq!(read_b(&format!("saves/{player}")), "old");
         assert_eq!(fs::read_to_string(s[1].backups[0].join(player)).unwrap(), "new");
+
+        // B was only started since: A, with the later saved game, stays the newest.
+        let sarc = player.replace("Player", "SARC0000");
+        let at = |t| UNIX_EPOCH + Duration::from_secs(t);
+        for (b, t) in [("A", 2000), ("B", 1000)] {
+            let p = root(b).join("saves").join(&sarc);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, "game").unwrap();
+            fs::File::options().write(true).open(&p).unwrap().set_modified(at(t)).unwrap();
+        }
+        fs::write(root("B").join("saves").join(player), "started").unwrap();
+        let s = read(&builds);
+        assert_eq!((s[0].newest, s[1].newest), (Some(at(2000)), Some(at(1000))));
 
         for _ in 0..7 {
             sync(&s[0], &s, &w).unwrap();
