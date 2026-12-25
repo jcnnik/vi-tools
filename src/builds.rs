@@ -942,7 +942,16 @@ pub fn fetch_releases(src: Source, w: &Worker) -> Result<(String, Vec<Release>),
     for (i, (host, repo)) in src.hosts.iter().enumerate() {
         let url = if host == "github.com" { format!("https://api.github.com/repos/{repo}/releases?per_page=100") } else { format!("https://{host}/api/v1/repos/{repo}/releases?limit=50") };
         match get(&url) {
-            Ok(v) => return Ok((host.clone(), v)),
+            Ok(mut v) => {
+                if src == Kind::Darner.source() {
+                    // Radicle not reachable: nothing is marked, and an install asks it again anyway.
+                    match radicle(Kind::Darner) {
+                        Ok(list) => mark_unsigned(&mut v, &list),
+                        Err(e) => w.warn(format!("Radicle, for Darner's signatures: {e}")),
+                    }
+                }
+                return Ok((host.clone(), v));
+            }
             Err(e) => {
                 if let Some((next, _)) = src.hosts.get(i + 1) {
                     w.warn(format!("{host}/{repo}: {e}. Trying {next} instead."));
@@ -1001,6 +1010,43 @@ fn radicle(kind: Kind) -> R<serde_json::Value> {
 /// Whether a signed release was made from `commit`, and names no other tag than `tag`.
 pub fn signed_commit(kind: Kind, tag: &str, commit: &str) -> R<bool> {
     Ok(radicle(kind)?.as_array().into_iter().flatten().any(|r| r["oid"] == commit && r["tagName"].as_str().is_none_or(|t| t == tag)))
+}
+
+fn mark_unsigned(releases: &mut [Release], list: &serde_json::Value) {
+    for r in releases {
+        r.unsigned = Kind::Darner.asset(r).is_some_and(|a| cids_in(list, a).is_empty());
+    }
+}
+
+/// The SHA-256 in the text of a release, on a line that names the file: "sha256 of darner.exe: <hash>".
+fn sum_in_body(r: &Release, name: &str) -> Option<String> {
+    let hash = |w: &&str| w.len() == 64 && w.bytes().all(|c| c.is_ascii_hexdigit());
+    r.body.as_deref()?.lines().filter(|l| l.contains(name)).find_map(|l| l.split(|c: char| !c.is_ascii_alphanumeric()).find(hash)).map(str::to_lowercase)
+}
+
+/// Installs a release of Darner that nobody signed, after the player agreed to it: checked only against the
+/// SHA-256 in its text, which whoever controls the release page can change together with the file.
+pub fn install_unsigned(b: &Build, rel: &Release, w: &Worker) -> R<String> {
+    let a = b.asset(rel).ok_or("this release has no Windows package")?;
+    // Signed meanwhile, or a project without signatures: the full check.
+    if b.kind != Kind::Darner || !cids_in(&radicle(b.kind)?, a).is_empty() {
+        return install(b, rel, w);
+    }
+    if let Some(p) = b.running() {
+        return Err(format!("{p} is running: close it first").into());
+    }
+    if !b.source().owns(&a.browser_download_url) {
+        return Err(format!("{} is not on {}'s release pages: not downloaded", a.browser_download_url, b.source().label()).into());
+    }
+    let sha = sum_in_body(rel, &a.name).ok_or(format!("the release names no SHA-256 for {}: not installed", a.name))?;
+    let state = b.dir.join(STATE);
+    fs::create_dir_all(&state)?;
+    let exe = state.join(&a.name);
+    install::fetch(&a.browser_download_url, &exe, Some(&sha), a.size, &a.name, w)?;
+    w.warn(format!("{}: not signed. Only its SHA-256 on the release page was checked.", a.name));
+    let zip = exe.with_extension("zip");
+    wrap(&exe, &zip)?;
+    install_zip(b, &zip, &rel.tag_name, w)
 }
 
 /// The content ids Radicle lists for the file `a`: same name, same size, not withdrawn.
@@ -1444,8 +1490,15 @@ mod tests {
         ]}]);
         let a = |name: &str, url: &str| Asset { name: name.into(), size: 5, browser_download_url: url.into(), digest: None };
         assert_eq!(cids_in(&list, &a("darner.exe", "")), ["good"]);
+        let sha = "8D4682890b4eab29722c6bb5cee10222394f2304fcde1ff04b975e34741ddc95";
+        let rel = |size, body: &str| Release { tag_name: "v1".into(), name: None, prerelease: false, draft: false, unsigned: false, published_at: None, body: Some(body.into()), assets: vec![Asset { size, ..a("darner.exe", "") }] };
+        let mut v = [rel(5, ""), rel(9, "")];
+        mark_unsigned(&mut v, &list);
+        assert_eq!(v.map(|r| r.unsigned), [false, true]);
+        assert_eq!(sum_in_body(&rel(5, &format!("New\n\nsha256 of darner.exe: {sha}")), "darner.exe"), Some(sha.to_lowercase()));
+        assert_eq!(sum_in_body(&rel(5, &format!("sha256 of other.exe: {sha}\ndarner.exe: 1234")), "darner.exe"), None);
 
-        let sums = |url: &str| Kind::Coroq.source().sums(&Release { tag_name: "v1".into(), name: None, prerelease: false, draft: false, published_at: None, body: None, assets: vec![a("SHA256SUMS.txt", url)] });
+        let sums = |url: &str| Kind::Coroq.source().sums(&Release { tag_name: "v1".into(), name: None, prerelease: false, draft: false, unsigned: false, published_at: None, body: None, assets: vec![a("SHA256SUMS.txt", url)] });
         assert!(sums("https://git.gtahub.st/InternalEXE/coroq/raw/branch/downloads/v1/SHA256SUMS.txt").is_some());
         assert!(sums("https://git.gtahub.st/someone/coroq/raw/branch/downloads/v1/SHA256SUMS.txt").is_none());
         assert!(sums("https://git.gtahub.st/InternalEXE/coroq/raw/branch/someone/v1/SHA256SUMS.txt").is_none());
@@ -1502,7 +1555,7 @@ mod tests {
         z.finish().unwrap();
         let digest = format!("sha256:{}", install::sha256_file(&zip_path).unwrap());
         let asset = Asset { name: "vodka-win64.zip".into(), size: fs::metadata(&zip_path).unwrap().len(), browser_download_url: "https://github.com/skuza-oss/vodka/releases/download/v0.7.7/vodka-win64.zip".into(), digest: Some(digest) };
-        let rel = Release { tag_name: "v0.7.7".into(), name: None, prerelease: false, draft: false, published_at: None, body: None, assets: vec![asset] };
+        let rel = Release { tag_name: "v0.7.7".into(), name: None, prerelease: false, draft: false, unsigned: false, published_at: None, body: None, assets: vec![asset] };
         let b = Build::fixed(Kind::Vodka, root.clone());
         let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
         let read = |rel: &str| fs::read_to_string(root.join(rel)).ok();
@@ -1549,7 +1602,7 @@ mod tests {
         let dropin = Asset { name: "LarpMoreBetter-0.7.0-hotfix1-dropin.zip".into(), size: 1, browser_download_url: url.clone(), digest: None };
         let dropin_from = Asset { name: "LarpMoreBetter-0.7.0-hotfix1-dropin-from-0.7.0.zip".into(), ..dropin.clone() };
         let asset = Asset { name: name.into(), size: fs::metadata(&zip_path).unwrap().len(), browser_download_url: url, digest: Some(digest) };
-        let rel = Release { tag_name: "v0.7.0-hotfix1".into(), name: None, prerelease: true, draft: false, published_at: None, body: None, assets: vec![dropin, dropin_from, asset] };
+        let rel = Release { tag_name: "v0.7.0-hotfix1".into(), name: None, prerelease: true, draft: false, unsigned: false, published_at: None, body: None, assets: vec![dropin, dropin_from, asset] };
         assert_eq!(Kind::LarpMoreBetter.asset(&rel).map(|a| a.name.as_str()), Some(name));
         let b = Build::fixed(Kind::LarpMoreBetter, root.clone());
         let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
@@ -1594,7 +1647,7 @@ mod tests {
         let digest = format!("sha256:{}", install::sha256_file(&zip_path).unwrap());
         let url = format!("https://github.com/larp-more-better/larp-more-better/releases/download/v0.7.0-hotfix1/{name}");
         let asset = Asset { name: name.into(), size: fs::metadata(&zip_path).unwrap().len(), browser_download_url: url, digest: Some(digest) };
-        let rel = Release { tag_name: "v0.7.0-hotfix1".into(), name: None, prerelease: true, draft: false, published_at: None, body: None, assets: vec![asset] };
+        let rel = Release { tag_name: "v0.7.0-hotfix1".into(), name: None, prerelease: true, draft: false, unsigned: false, published_at: None, body: None, assets: vec![asset] };
         let b = Build::fixed(Kind::LarpMoreBetter, root.clone());
         let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
         let read = |rel: &str| fs::read_to_string(root.join(rel)).ok();
@@ -1625,7 +1678,7 @@ mod tests {
     #[test]
     fn picks_split_zips_and_cleans_up() {
         let part = |n: &str| Asset { name: n.into(), size: 1, browser_download_url: String::new(), digest: None };
-        let rel = Release { tag_name: "v0.6.3".into(), name: None, prerelease: false, draft: false, published_at: None, body: None, assets: vec![part("larp-more-better-v0.6.3-SHA256SUMS.txt"), part("larp-more-better-v0.6.3-universal.zip.002"), part("larp-more-better-v0.6.3-universal.zip.001")] };
+        let rel = Release { tag_name: "v0.6.3".into(), name: None, prerelease: false, draft: false, unsigned: false, published_at: None, body: None, assets: vec![part("larp-more-better-v0.6.3-SHA256SUMS.txt"), part("larp-more-better-v0.6.3-universal.zip.002"), part("larp-more-better-v0.6.3-universal.zip.001")] };
         assert_eq!(Kind::LarpMoreBetter.asset(&rel).map(|a| a.name.as_str()), Some("larp-more-better-v0.6.3-universal.zip.001"));
 
         let root = tmp("disk");
@@ -1749,7 +1802,7 @@ mod tests {
     #[test]
     fn picks_a_custom_builds_zip() {
         let r = |names: &[&str]| Release {
-            tag_name: "v1".into(), name: None, prerelease: false, draft: false, published_at: None, body: None,
+            tag_name: "v1".into(), name: None, prerelease: false, draft: false, unsigned: false, published_at: None, body: None,
             assets: names.iter().map(|n| Asset { name: n.to_string(), size: 1, browser_download_url: String::new(), digest: None }).collect(),
         };
         let pick = |names: &[&str]| custom_asset(&r(names)).map(|a| a.name.clone());

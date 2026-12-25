@@ -42,6 +42,9 @@ pub struct Release {
     pub name: Option<String>,
     pub prerelease: bool,
     pub draft: bool,
+    /// Darner: Radicle lists no signature for its file (yet).
+    #[serde(skip)]
+    pub unsigned: bool,
     pub published_at: Option<String>,
     pub body: Option<String>,
     pub assets: Vec<Asset>,
@@ -1086,7 +1089,7 @@ mod tests {
             }
             z.finish().unwrap();
             let asset = Asset { name, size: fs::metadata(&p).unwrap().len(), browser_download_url: format!("https://github.com/{REPO}/releases/download/{tag}/x"), digest: Some(format!("sha256:{}", sha256_file(&p).unwrap())) };
-            (Release { tag_name: tag.into(), name: None, prerelease: false, draft: false, published_at: Some(date.into()), body: None, assets: vec![asset] }, p)
+            (Release { tag_name: tag.into(), name: None, prerelease: false, draft: false, unsigned: false, published_at: Some(date.into()), body: None, assets: vec![asset] }, p)
         };
         let (r131, z131) = mk("v1.3.1", "2026-12-01", files_131);
         let (r130, z130) = mk("v1.3.0", "2026-11-01", files_130);

@@ -251,7 +251,7 @@ mod tests {
     #[test]
     fn picks_the_larp_zip() {
         let a = |n: &str| Asset { name: n.into(), size: 1, browser_download_url: String::new(), digest: None };
-        let r = Release { tag_name: "v0.13.1-alpha".into(), name: None, prerelease: false, draft: false, published_at: None, body: None, assets: vec![a("Kerosene-0.13.1-alpha-victory-darner.zip"), a("Kerosene-0.13.1-alpha-larp.zip")] };
+        let r = Release { tag_name: "v0.13.1-alpha".into(), name: None, prerelease: false, draft: false, unsigned: false, published_at: None, body: None, assets: vec![a("Kerosene-0.13.1-alpha-victory-darner.zip"), a("Kerosene-0.13.1-alpha-larp.zip")] };
         assert_eq!(asset(&r).unwrap().name, "Kerosene-0.13.1-alpha-larp.zip");
         assert!(source().owns("https://git.kerosene.gg/ACDevKit/Kerosene/releases/download/v0.13.1-alpha/x.zip"));
     }

@@ -134,7 +134,7 @@ fn newest(b: &Build, build: bool, w: &Worker) -> R<String> {
     let (_, list) = builds::fetch_releases(b.source(), w)?;
     let rel = list
         .iter()
-        .find(|r| !r.prerelease && b.asset(r).is_some())
+        .find(|r| !r.prerelease && !r.unsigned && b.asset(r).is_some())
         .or_else(|| list.iter().find(|r| b.asset(r).is_some()))
         .ok_or(format!("{} has no release with a Windows package", b.name()))?;
     if build { source::install(b, rel, w) } else { builds::install(b, rel, w) }
