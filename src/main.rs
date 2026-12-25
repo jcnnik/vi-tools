@@ -1,5 +1,5 @@
-//! VI Tools: keeps the GTA VI builds next to it (LarpCity, Vodka, Tequila, Kelvaroq, larp-more-better) and the
-//! Kerosene mod menu in them up to date, sets the NVIDIA driver profile (shader heap, G-SYNC) of each
+//! VI Tools: keeps the GTA VI builds next to it (LarpCity, Vodka, Tequila, Kelvaroq, larp-more-better, Coroq,
+//! Darner) and the Kerosene mod menu in them up to date, sets the NVIDIA driver profile (shader heap, G-SYNC) of each
 //! build, sets up LarpCity's frame generation, and keeps itself up to date from its own GitHub releases.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -17,6 +17,7 @@ mod mods;
 mod nv;
 mod saves;
 mod setup;
+mod source;
 mod task;
 mod update;
 

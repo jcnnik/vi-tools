@@ -186,7 +186,7 @@ fn fetch_from(host: Host) -> R<Vec<Release>> {
 
 /// Only files from LarpCity's repo on GitHub or its Gitea are downloaded, whatever URL the release list names.
 fn official(url: &str) -> bool {
-    [Host::GitHub, Host::Gitea].iter().any(|h| url.starts_with(&format!("https://{}/{REPO}/releases/download/", h.domain())))
+    crate::builds::plain_url(url) && [Host::GitHub, Host::Gitea].iter().any(|h| url.starts_with(&format!("https://{}/{REPO}/releases/download/", h.domain())))
 }
 
 /// The asset's SHA-256: a digest in the release list if it has one (Gitea gives none), else its line in
@@ -265,7 +265,7 @@ pub fn fetch(url: &str, dest: &Path, want: Option<&str>, size: u64, label: &str,
             return Err(format!("Wrong checksum for {label} (expected {x}, got {got})").into());
         }
         Some(_) => w.ok(format!("{label}: SHA-256 verified.")),
-        None => w.warn(format!("{label}: no checksum published, not verified.")),
+        None => {}
     }
     fs::rename(&tmp, dest)?;
     Ok(())
@@ -276,7 +276,11 @@ fn download(r: &Release, a: &Asset, dest: &Path, w: &Worker) -> R<()> {
     if !official(&a.browser_download_url) {
         return Err(format!("{} is not in LarpCity's repo on GitHub or {}: not downloaded", a.browser_download_url, Host::Gitea.domain()).into());
     }
-    fetch(&a.browser_download_url, dest, asset_sha256(r, a).as_deref(), a.size, &a.name, w)
+    let sha = asset_sha256(r, a);
+    if sha.is_none() {
+        w.warn(format!("{}: no checksum published, not verified.", a.name));
+    }
+    fetch(&a.browser_download_url, dest, sha.as_deref(), a.size, &a.name, w)
 }
 
 /// The zip of the installed version, opened on first use: tells which files the player changed.
@@ -820,6 +824,21 @@ pub fn shortcuts(root: &Path) -> R<String> {
         made.push(file.display().to_string());
     }
     Ok(format!("made {}", made.join(" and ")))
+}
+
+/// VI Tools' own entry in the Start menu.
+fn own_link() -> R<PathBuf> {
+    Ok(known_folder(false)?.join("VI Tools.lnk"))
+}
+
+pub fn in_start_menu() -> bool {
+    own_link().is_ok_and(|f| f.is_file())
+}
+
+pub fn add_to_start_menu() -> R<String> {
+    let exe = std::env::current_exe()?;
+    make_link(&own_link()?, &exe, "", exe.parent().unwrap_or(&exe), &exe, "Manages GTA VI builds, mods and saves", false)?;
+    Ok("VI Tools is in the Start menu".into())
 }
 
 /// The desktop (true) or the Start menu's Programs folder.

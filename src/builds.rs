@@ -1,7 +1,7 @@
-//! The builds VI Tools manages side by side (LarpCity, Vodka, Tequila, Kelvaroq, larp-more-better): which one a
+//! The builds VI Tools manages side by side (LarpCity, Vodka, Tequila, Kelvaroq, larp-more-better, Coroq, Darner): which one a
 //! folder holds, the version in it, its releases (GitHub, else the project's mirror) and installing a
 //! release in place. LarpCity keeps its own installer (install.rs: packages per graphics card, merged
-//! scripts); the others take their one Windows zip, keep the player's files and back up what they replace.
+//! scripts); the others take their one Windows zip (Darner: its one program), keep the player's files and back up what they replace.
 //! Builds the player adds from a repository link are "custom": their folder holds .vi-tools\source.json
 //! with the name and the link, which is all VI Tools needs to find and update them.
 use std::collections::HashSet;
@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use zip::ZipArchive;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::install::{self, agent, Asset, Release, Rollback, UA};
 use crate::nv;
@@ -28,6 +29,10 @@ pub enum Kind {
     Tequila,
     Kelvaroq,
     LarpMoreBetter,
+    /// A fork of Kelvaroq with its layout.
+    Coroq,
+    /// One program, darner.exe, in a folder of its own. It writes the rest beside itself.
+    Darner,
     /// Added by the player from a repository link.
     Custom,
 }
@@ -77,7 +82,14 @@ impl Source {
     /// Only files from the project's own release pages are downloaded, whatever URL a list names.
     pub fn owns(&self, url: &str) -> bool {
         let url = url.to_ascii_lowercase();
-        self.hosts.iter().any(|(host, repo)| url.starts_with(&format!("https://{host}/{repo}/releases/download/").to_ascii_lowercase()))
+        plain_url(&url) && self.hosts.iter().any(|(host, repo)| url.starts_with(&format!("https://{host}/{repo}/releases/download/").to_ascii_lowercase()))
+    }
+
+    /// The release's SHA256SUMS.txt: on its release page, or on the "downloads" branch, where Coroq keeps it
+    /// and only its owner can write.
+    fn sums(&self, r: &Release) -> Option<String> {
+        let branch = |url: &str| plain_url(url) && self.hosts.iter().any(|(h, p)| url.eq_ignore_ascii_case(&format!("https://{h}/{p}/raw/branch/downloads/{}/SHA256SUMS.txt", r.tag_name)));
+        r.assets.iter().map(|a| (&a.name, &a.browser_download_url)).find(|(n, u)| n.ends_with("SHA256SUMS.txt") && (self.owns(u) || branch(u))).map(|(_, u)| u.clone())
     }
 
     /// The release page of `tag` on the host the list came from.
@@ -85,6 +97,12 @@ impl Source {
         let repo = self.hosts.iter().find(|(h, _)| h == host).or(self.hosts.first()).map_or("", |(_, r)| r.as_str());
         format!("https://{host}/{repo}/releases/tag/{tag}")
     }
+}
+
+/// Whether a link stays below the folder it names: no "..", written out or encoded.
+pub fn plain_url(url: &str) -> bool {
+    let u = url.to_ascii_lowercase();
+    !["..", "%2e", "%2f", "%5c", "\\"].iter().any(|x| u.contains(x))
 }
 
 /// What .vi-tools\source.json of a custom build holds.
@@ -114,6 +132,8 @@ impl Kind {
             Kind::Tequila => "Tequila",
             Kind::Kelvaroq => "Kelvaroq",
             Kind::LarpMoreBetter => "larp-more-better",
+            Kind::Coroq => "Coroq",
+            Kind::Darner => "Darner",
             Kind::Custom => "Custom",
         }
     }
@@ -130,6 +150,8 @@ impl Kind {
             Kind::Tequila => Source::of(&[("github.com", "recompdev/tequila")]),
             Kind::Kelvaroq => Source::of(&[("github.com", "fablinoo/kelvaroq")]),
             Kind::LarpMoreBetter => Source::of(&[("github.com", "larp-more-better/larp-more-better"), ("git.gtahub.st", "larp-more-better/larp-more-better")]),
+            Kind::Coroq => Source::of(&[("git.gtahub.st", "InternalEXE/coroq")]),
+            Kind::Darner => Source::of(&[("git.gtahub.st", "TrustNo1/Darner")]),
             Kind::Custom => Source::of(&[]),
         }
     }
@@ -143,13 +165,15 @@ impl Kind {
             Kind::Tequila => nv::Target::new("larp", &["tequila.exe"]),
             Kind::Kelvaroq => nv::Target::new("Kelvaroq", &["kelvaroq-engine.exe"]),
             Kind::LarpMoreBetter => nv::Target::new("Larp (shader heap)", &["larp.exe", "larp-znver5.exe"]),
+            Kind::Coroq => nv::Target::new("Coroq", &["coroq-engine.exe"]),
+            Kind::Darner => nv::Target::new("Darner (shader heap)", &["darner.exe"]),
             Kind::Custom => nv::Target::new("", &[]),
         }
     }
 
-    /// Kelvaroq's launcher writes its profile's shader heap itself and would undo a change from here.
+    /// The launchers of Kelvaroq and Coroq write their profile's shader heap themselves and would undo a change from here.
     pub fn sets_heap(self) -> bool {
-        self != Kind::Kelvaroq
+        !matches!(self, Kind::Kelvaroq | Kind::Coroq)
     }
 
     /// The programs that hold the build's files open while it runs.
@@ -160,6 +184,9 @@ impl Kind {
             Kind::Tequila => &["tequila.exe", "tequila-launcher.exe"],
             Kind::Kelvaroq => &["Kelvaroq.exe", "kelvaroq-desktop.exe", "native/kelvaroq-engine.exe"],
             Kind::LarpMoreBetter => &["bin/larp.exe", "bin/larp-znver5.exe", "larp-launcher.exe"],
+            Kind::Coroq => &["Coroq.exe", "coroq-desktop.exe", "native/coroq-engine.exe"],
+            // The second one is the game itself, which the first makes and starts.
+            Kind::Darner => &["darner.exe", "native/darner.exe"],
             Kind::Custom => &[],
         }
     }
@@ -177,6 +204,12 @@ impl Kind {
             Some(Kind::Tequila)
         } else if dir.join("Kelvaroq.exe").is_file() && dir.join("kelvaroq-files.json").is_file() {
             Some(Kind::Kelvaroq)
+        } else if dir.join("Coroq.exe").is_file() && dir.join("coroq-files.json").is_file() {
+            Some(Kind::Coroq)
+        } else if dir.join("darner.exe").is_file() && dir.join(STATE).join(VERSION_FILE).is_file() && !dir.join(install::GAME_EXE).is_file() {
+            // Only one VI Tools installed: a loose darner.exe (in the game folder, as its guide says, or in Downloads)
+            // is no build, as Uninstall would take the whole folder with it. Nor is the game it makes in native\.
+            Some(Kind::Darner)
         } else {
             None
         }
@@ -196,8 +229,8 @@ impl Kind {
             Kind::Vodka => crate::framegen::product_version(&dir.join("vodka-launcher.exe"))
                 .or_else(|| fs::read_to_string(dir.join("CHANGELOG.md")).ok()?.lines().find_map(|l| l.strip_prefix("## ")?.split_whitespace().next().map(str::to_string))),
             Kind::Tequila => crate::framegen::product_version(&dir.join("tequila-launcher.exe")),
-            Kind::Kelvaroq => first_line(&dir.join("RELEASE_NOTES.md"))?.split_whitespace().last().map(str::to_string),
-            Kind::Custom => first_line(&dir.join(STATE).join(VERSION_FILE)).filter(|s| !s.is_empty()),
+            Kind::Kelvaroq | Kind::Coroq => first_line(&dir.join("RELEASE_NOTES.md"))?.split_whitespace().last().map(str::to_string),
+            Kind::Darner | Kind::Custom => first_line(&dir.join(STATE).join(VERSION_FILE)).filter(|s| !s.is_empty()),
         }
     }
 
@@ -206,7 +239,8 @@ impl Kind {
         let wants = |name: &str| match self {
             Kind::Vodka => name == "vodka-win64.zip",
             Kind::Tequila => name == "tequila-win64.zip",
-            Kind::Kelvaroq => name.ends_with("-windows-x64.zip"),
+            Kind::Kelvaroq | Kind::Coroq => name.ends_with("-windows-x64.zip"),
+            Kind::Darner => name == "darner.exe",
             // 0.6: larp-more-better-v0.6.3-universal.zip; 0.7: LarpMoreBetter-0.7.0-hotfix1.zip (the ones with -dropin, as in LarpMoreBetter-0.8.1-dropin-from-0.8.0.zip, only patch the version before).
             Kind::LarpMoreBetter => name.ends_with("-universal.zip") || (name.starts_with("LarpMoreBetter-") && name.ends_with(".zip") && !name.contains("-dropin")),
             Kind::LarpCity => false,
@@ -228,7 +262,9 @@ impl Kind {
                 ["data/", "cache", "logs/", "mods/", "screenshots/", "settings-backup/", "hdrcalibration/", "controls/", ".vi-tools/", "bin/dlssnr/"].iter().any(|p| rel.starts_with(p))
                     || ["game-dir.txt", "options.ini", "controls.ini", "env.ini", "launcher.ini", "bindings.ini", "user.ps1", "user.env", "lmb.toml", "bin/xinput1_4.dll"].contains(&rel)
             },
-            Kind::Kelvaroq | Kind::LarpCity => |rel| rel.starts_with(".vi-tools/") || rel.starts_with(".larp-updater/"),
+            // The package is darner.exe alone; what it makes itself is made again.
+            Kind::Darner => |rel| rel != "darner.exe" && !rel.starts_with("native/") && !rel.starts_with("D3D12/"),
+            Kind::Kelvaroq | Kind::Coroq | Kind::LarpCity => |rel| rel.starts_with(".vi-tools/") || rel.starts_with(".larp-updater/"),
             // A project VI Tools does not know: the usual folders of a player, and every settings file kept as it is.
             Kind::Custom => |rel| {
                 ["cache", "data/", "logs/", "mods/", "saves/", "screenshots/", ".vi-tools/"].iter().any(|p| rel.starts_with(p))
@@ -359,7 +395,8 @@ impl Build {
     /// The ways to start the build, as its README describes them: its launcher, and the game straight
     /// away with the launcher's settings. Only those whose program is there.
     pub fn starts(&self) -> Vec<(&'static str, Start)> {
-        let exe = |p: &str, args: &[&'static str]| Start::Exe(self.dir.join(p), args.to_vec());
+        let strings = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let exe = |p: &str, args: &[&str]| Start::Exe(self.dir.join(p), strings(args));
         let v = match self.kind {
             // No launcher: series-x.cmd and series-s.cmd start the game.
             Kind::LarpCity => vec![("Play Series X", exe("series-x.cmd", &[])), ("Play Series S", exe("series-s.cmd", &[]))],
@@ -368,7 +405,19 @@ impl Build {
             // Its launcher has no --play.
             Kind::Tequila => vec![("Launcher", exe("tequila-launcher.exe", &[]))],
             // shortcut: plays the first game of Kelvaroq's library; pass its path once the library holds more than one.
-            Kind::Kelvaroq => vec![("Play", Start::Hidden(self.dir.join("kelvaroq-cli.exe"), vec!["launch", "1"])), ("Launcher", exe("Kelvaroq.exe", &[]))],
+            Kind::Kelvaroq => vec![("Play", Start::Hidden(self.dir.join("kelvaroq-cli.exe"), strings(&["launch", "1"]))), ("Launcher", exe("Kelvaroq.exe", &[]))],
+            // Play once its launcher ran: before, the library is empty and nothing would happen.
+            Kind::Coroq => {
+                let ran = std::env::var_os("APPDATA").is_some_and(|a| Path::new(&a).join("Coroq").is_dir());
+                let play = ran.then(|| ("Play", Start::Hidden(self.dir.join("coroq-cli.exe"), strings(&["launch", "1"]))));
+                play.into_iter().chain([("Launcher", exe("Coroq.exe", &[]))]).collect()
+            }
+            // Without the game's path it looks for the game beside itself.
+            Kind::Darner => {
+                let game = Some(install::game_dir(&self.dir)).filter(|g| g.1).map(|g| PathBuf::from(g.0)).or_else(crate::setup::remembered);
+                let game = game.map(|g| g.join(install::GAME_EXE).display().to_string());
+                vec![("Play", exe("darner.exe", &game.as_deref().map_or(vec![], |g| vec!["run", g, "--execute"])))]
+            }
             // launch.ps1 without -Profile takes the preset saved in the launcher.
             // 0.7 on: larp-launcher.exe --play, as its README says.
             Kind::LarpMoreBetter if !self.dir.join("bin").join("launch.ps1").is_file() => vec![("Play", exe("larp-launcher.exe", &["--play"])), ("Launcher", exe("larp-launcher.exe", &[]))],
@@ -391,9 +440,9 @@ impl Build {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Start {
     /// A program (or .cmd) with its arguments; console programs get a window of their own.
-    Exe(PathBuf, Vec<&'static str>),
+    Exe(PathBuf, Vec<String>),
     /// A console program without its window.
-    Hidden(PathBuf, Vec<&'static str>),
+    Hidden(PathBuf, Vec<String>),
     /// A PowerShell script in a window that waits for a key at the end, as the builds' .cmd files do.
     Script(PathBuf),
 }
@@ -413,7 +462,11 @@ impl Start {
         let mut c = match self {
             Start::Exe(p, args) => {
                 let mut c = std::process::Command::new(p);
-                c.args(args);
+                match args.as_slice() {
+                    // Without arguments, as by a double click, Darner keeps its window open to show why a start failed.
+                    [run, game, _] if run == "run" && p.ends_with("darner.exe") => c.env("DARNER_GAME_DIR", Path::new(game).parent().unwrap_or(dir)),
+                    _ => c.args(args),
+                };
                 c
             }
             Start::Hidden(p, args) => {
@@ -583,6 +636,11 @@ pub fn within(p: &Path, dir: &Path) -> bool {
     l(p).starts_with(l(dir))
 }
 
+/// Builds with a data folder of their own name: they never use larp's.
+fn apart(k: Kind) -> bool {
+    matches!(k, Kind::Kelvaroq | Kind::Coroq | Kind::Darner)
+}
+
 /// The folders a build keeps outside its own, as (environment variable, name), without those one of `others` uses too.
 fn user_data(kind: Kind, others: &[Kind]) -> Vec<(&'static str, &'static str)> {
     let mut v: Vec<(&str, &str)> = match kind {
@@ -591,10 +649,12 @@ fn user_data(kind: Kind, others: &[Kind]) -> Vec<(&'static str, &'static str)> {
         Kind::Vodka => vec![("LOCALAPPDATA", "app.skuza.vodka"), ("APPDATA", "app.skuza.vodka")],
         Kind::Tequila => vec![("LOCALAPPDATA", "app.tequila.launcher"), ("APPDATA", "app.tequila.launcher")],
         Kind::LarpMoreBetter => vec![("LOCALAPPDATA", "larp-epoch3-frontier")],
+        Kind::Coroq => vec![("LOCALAPPDATA", "Coroq"), ("APPDATA", "Coroq")],
+        Kind::Darner => vec![("LOCALAPPDATA", "darner")],
         _ => vec![],
     };
     // larp and all its forks share this one; a build added by link may be a fork too.
-    if !matches!(kind, Kind::Kelvaroq | Kind::Custom) && others.iter().all(|k| *k == Kind::Kelvaroq) {
+    if !apart(kind) && kind != Kind::Custom && others.iter().all(|k| apart(*k)) {
         v.push(("LOCALAPPDATA", "larp"));
     }
     v
@@ -619,7 +679,9 @@ pub fn leftovers(b: &Build, all: &[Build]) -> R<Leftovers> {
         files.push(parent.join(format!("{name}.new")));
     }
     let kinds: Vec<Kind> = others.iter().map(|o| o.kind).collect();
-    files.extend(user_data(b.kind, &kinds).into_iter().filter_map(|(var, name)| Some(PathBuf::from(std::env::var_os(var)?).join(name))));
+    // A darner.exe beside the game, put there by hand, uses the same saves.
+    let by_hand = b.kind == Kind::Darner && [Some(PathBuf::from(install::game_dir(&dir).0)), crate::setup::remembered()].into_iter().flatten().any(|g| g.join("darner.exe").is_file());
+    files.extend(user_data(b.kind, &kinds).into_iter().filter(|_| !by_hand).filter_map(|(var, name)| Some(PathBuf::from(std::env::var_os(var)?).join(name))));
     files.extend(install::links_into(&dir));
     files.retain(|p| p.exists());
     for o in others {
@@ -738,10 +800,11 @@ fn recycle(_: &Path) -> R<()> {
 /// "GTA VI (<build>).lnk" on the desktop, starting the build as its first Play does.
 pub fn shortcut(b: &Build) -> R<String> {
     let (_, s) = b.starts().into_iter().next().ok_or("nothing to start in this build")?;
+    let line = |a: &[String]| a.iter().map(|x| if x.contains(' ') { format!("\"{x}\"") } else { x.clone() }).collect::<Vec<_>>().join(" ");
     let (target, args, minimized) = match &s {
-        Start::Exe(p, a) => (p.clone(), a.join(" "), false),
+        Start::Exe(p, a) => (p.clone(), line(a), false),
         // The console only waits for the game: minimized.
-        Start::Hidden(p, a) => (p.clone(), a.join(" "), true),
+        Start::Hidden(p, a) => (p.clone(), line(a), true),
         Start::Script(p) => (PathBuf::from(std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into())), format!("/c powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\" & pause", p.display()), false),
     };
     // The icon of the build's launcher, else of what it starts.
@@ -813,7 +876,7 @@ pub fn scan(bases: &[PathBuf]) -> Vec<Build> {
             }
         }
     }
-    let order = |k: Kind| [Kind::LarpCity, Kind::Vodka, Kind::Tequila, Kind::Kelvaroq, Kind::LarpMoreBetter, Kind::Custom].iter().position(|x| *x == k);
+    let order = |k: Kind| [Kind::LarpCity, Kind::Vodka, Kind::Tequila, Kind::Kelvaroq, Kind::LarpMoreBetter, Kind::Coroq, Kind::Darner, Kind::Custom].iter().position(|x| *x == k);
     out.sort_by(|a, b| (order(a.kind), &a.dir).cmp(&(order(b.kind), &b.dir)));
     out
 }
@@ -892,21 +955,92 @@ pub fn fetch_releases(src: Source, w: &Worker) -> Result<(String, Vec<Release>),
 }
 
 /// Downloads a release file from the project's own pages, checked against the SHA-256 GitHub lists
-/// for it or, on a mirror, against the release's *SHA256SUMS.txt. Without either nothing is installed.
+/// for it or, on a mirror, against the release's *SHA256SUMS.txt, or for Darner against the BLAKE3 hash
+/// Radicle lists. Without any of them nothing is installed.
 pub fn download(src: Source, r: &Release, a: &Asset, dest: &Path, w: &Worker) -> R<()> {
     if !src.owns(&a.browser_download_url) {
         return Err(format!("{} is not on {}'s release pages: not downloaded", a.browser_download_url, src.label()).into());
     }
+    // First, so that a SHA-256 on the release page cannot stand in for the maintainer's signature.
+    if src == Kind::Darner.source() {
+        let want = cids_in(&radicle(Kind::Darner)?, a);
+        if want.is_empty() {
+            return Err(format!("Radicle lists no hash for this {} yet: not installed", a.name).into());
+        }
+        install::fetch(&a.browser_download_url, dest, None, a.size, &a.name, w)?;
+        let mut h = blake3::Hasher::new();
+        std::io::copy(&mut File::open(dest)?, &mut h)?;
+        if !want.contains(&cid(h.finalize().as_bytes())) {
+            let _ = fs::remove_file(dest);
+            return Err(format!("{}: its BLAKE3 hash is not the one Radicle lists: not installed", a.name).into());
+        }
+        w.ok(format!("{}: BLAKE3 verified against Radicle.", a.name));
+        return Ok(());
+    }
     let sha = a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).map(str::to_string).or_else(|| {
-        let sums = r.assets.iter().find(|s| s.name.ends_with("SHA256SUMS.txt") && src.owns(&s.browser_download_url))?;
-        install::sum_for(&agent().get(&sums.browser_download_url).set("User-Agent", UA).call().ok()?.into_string().ok()?, &a.name)
+        install::sum_for(&agent().get(&src.sums(r)?).set("User-Agent", UA).call().ok()?.into_string().ok()?, &a.name)
     });
     let sha = sha.ok_or(format!("no SHA-256 published for {}: not installed", a.name))?;
     install::fetch(&a.browser_download_url, dest, Some(&sha), a.size, &a.name, w)
 }
 
+/// The repository of Darner or Coroq on Radicle.
+pub fn radicle_id(kind: Kind) -> R<&'static str> {
+    match kind {
+        Kind::Darner => Ok("z3ULDktgDAGeQZNxJa1e6gfoNzFzt"),
+        Kind::Coroq => Ok("z4UZCHMaBaq3yLXwHoG1q5DXVQL5U"),
+        _ => Err(format!("{} is not on Radicle", kind.name()).into()),
+    }
+}
+
+/// Its releases there, which the maintainers sign.
+fn radicle(kind: Kind) -> R<serde_json::Value> {
+    Ok(agent().get(&format!("https://oak.radicle.garden/api/v1/repos/rad:{}/releases", radicle_id(kind)?)).set("User-Agent", UA).call()?.into_json()?)
+}
+
+/// Whether a signed release was made from `commit`, and names no other tag than `tag`.
+pub fn signed_commit(kind: Kind, tag: &str, commit: &str) -> R<bool> {
+    Ok(radicle(kind)?.as_array().into_iter().flatten().any(|r| r["oid"] == commit && r["tagName"].as_str().is_none_or(|t| t == tag)))
+}
+
+/// The content ids Radicle lists for the file `a`: same name, same size, not withdrawn.
+// shortcut: matched by name and size, as Radicle's newer Darner releases name no tag; two releases of one size would both pass.
+fn cids_in(list: &serde_json::Value, a: &Asset) -> Vec<String> {
+    let files = list.as_array().into_iter().flatten().flat_map(|r| r["artifacts"].as_array().into_iter().flatten());
+    files
+        .filter(|f| f["name"] == a.name.as_str() && f["metadata"]["sizeBytes"] == a.size && f["redactions"].as_array().is_none_or(|x| x.is_empty()))
+        .filter_map(|f| Some(f["cid"].as_str()?.to_string()))
+        .collect()
+}
+
+/// A BLAKE3 hash as a content id (CIDv1, raw): "b" and the bytes in lower-case base32.
+fn cid(hash: &[u8; 32]) -> String {
+    let (mut out, mut bits, mut n) = (String::from("b"), 0u32, 0);
+    for b in [0x01, 0x55, 0x1e, 0x20].iter().chain(hash) {
+        bits = bits << 8 | *b as u32;
+        n += 8;
+        while n >= 5 {
+            n -= 5;
+            out.push(b"abcdefghijklmnopqrstuvwxyz234567"[(bits >> n & 31) as usize] as char);
+        }
+    }
+    if n > 0 {
+        out.push(b"abcdefghijklmnopqrstuvwxyz234567"[(bits << (5 - n) & 31) as usize] as char);
+    }
+    out
+}
+
+/// Puts a program that comes without a zip into one, so it installs and rolls back like the others.
+fn wrap(exe: &Path, zip_path: &Path) -> R<()> {
+    let mut z = ZipWriter::new(File::create(zip_path)?);
+    z.start_file(exe.file_name().unwrap_or_default().to_string_lossy(), SimpleFileOptions::default().compression_method(CompressionMethod::Stored))?;
+    std::io::copy(&mut File::open(exe)?, &mut z)?;
+    z.finish()?;
+    Ok(fs::remove_file(exe)?)
+}
+
 /// The release's Windows zip, downloaded into the build's .vi-tools folder.
-fn fetch_zip(b: &Build, rel: &Release, w: &Worker) -> R<PathBuf> {
+pub fn fetch_zip(b: &Build, rel: &Release, w: &Worker) -> R<PathBuf> {
     let a = b.asset(rel).ok_or("this release has no Windows package")?;
     let state = b.dir.join(STATE);
     fs::create_dir_all(&state)?;
@@ -914,6 +1048,11 @@ fn fetch_zip(b: &Build, rel: &Release, w: &Worker) -> R<PathBuf> {
     let zip_path = state.join(name);
     if name == a.name {
         download(b.source(), rel, a, &zip_path, w)?;
+        if name.ends_with(".exe") {
+            let zip = zip_path.with_extension("zip");
+            wrap(&zip_path, &zip)?;
+            return Ok(zip);
+        }
     } else {
         download_parts(b.source(), rel, name, &zip_path, w)?;
     }
@@ -923,8 +1062,8 @@ fn fetch_zip(b: &Build, rel: &Release, w: &Worker) -> R<PathBuf> {
 /// A zip the mirror split into name.001, .002 and so on: each part checked as download checks it, then
 /// joined, and the whole checked against the SHA-256 the release lists for the zip.
 fn download_parts(src: Source, r: &Release, name: &str, dest: &Path, w: &Worker) -> R<()> {
-    let sums = r.assets.iter().find(|s| s.name.ends_with("SHA256SUMS.txt") && src.owns(&s.browser_download_url)).ok_or("the release has no SHA256SUMS.txt: not installed")?;
-    let sums = agent().get(&sums.browser_download_url).set("User-Agent", UA).call()?.into_string()?;
+    let sums = src.sums(r).ok_or("the release has no SHA256SUMS.txt: not installed")?;
+    let sums = agent().get(&sums).set("User-Agent", UA).call()?.into_string()?;
     let want = install::sum_for(&sums, name).ok_or(format!("no SHA-256 published for {name}: not installed"))?.to_lowercase();
     if dest.is_file() && install::sha256_file(dest)? == want {
         w.log(format!("{name}: already downloaded."));
@@ -948,7 +1087,7 @@ fn download_parts(src: Source, r: &Release, name: &str, dest: &Path, w: &Worker)
 }
 
 /// The one folder every entry of a zip is in ("Kelvaroq-0.3.1-test.46/"), or "" when they are not.
-fn common_top(names: &[String]) -> String {
+pub fn common_top(names: &[String]) -> String {
     let top = |n: &String| n.split_once('/').map(|(t, _)| format!("{t}/"));
     match names.first().and_then(top) {
         Some(t) if names.iter().all(|n| n.starts_with(&t)) => t,
@@ -1095,7 +1234,7 @@ pub fn roll_back(b: &Build, w: &Worker) -> R<String> {
     }
     let r = b.last_install().ok_or("there is no install to roll back")?;
     install::restore(&b.dir, &r, b.kind.protected(), w)?;
-    if b.kind == Kind::Custom {
+    if matches!(b.kind, Kind::Custom | Kind::Darner) {
         fs::write(b.dir.join(STATE).join(VERSION_FILE), &r.from)?;
     }
     Ok(format!("{} rolled back from {} to {}", b.name(), r.to, r.from))
@@ -1233,9 +1372,16 @@ mod tests {
         let labels = |k| Build::fixed(k, d.clone()).starts().into_iter().map(|(l, _)| l).collect::<Vec<_>>();
         assert_eq!(labels(Kind::LarpCity), ["Play Series X"]);
         assert_eq!(labels(Kind::Vodka), ["Play", "Launcher"]);
-        assert_eq!(Build::fixed(Kind::Vodka, d.clone()).starts()[0].1, Start::Exe(d.join("vodka-launcher.exe"), vec!["--play"]));
+        assert_eq!(Build::fixed(Kind::Vodka, d.clone()).starts()[0].1, Start::Exe(d.join("vodka-launcher.exe"), vec!["--play".into()]));
         assert_eq!(labels(Kind::LarpMoreBetter), ["Play"]);
         assert!(labels(Kind::Kelvaroq).is_empty());
+        // Darner gets the game's path, as a shortcut to it would give it.
+        fs::write(d.join("darner.exe"), "").unwrap();
+        let game = d.join("The Game").join(install::GAME_EXE);
+        fs::create_dir_all(game.parent().unwrap()).unwrap();
+        fs::write(&game, "").unwrap();
+        install::set_game_dir(&d, &game.parent().unwrap().display().to_string()).unwrap();
+        assert_eq!(Build::fixed(Kind::Darner, d.clone()).starts()[0].1, Start::Exe(d.join("darner.exe"), vec!["run".into(), game.display().to_string(), "--execute".into()]));
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -1257,10 +1403,21 @@ mod tests {
         put(&d.join("Kelvaroq"), "Kelvaroq.exe", "");
         put(&d.join("Kelvaroq"), "kelvaroq-files.json", "{}");
         put(&d.join("Kelvaroq"), "RELEASE_NOTES.md", "# Kelvaroq 0.3.1-test.46\n");
+        put(&d.join("Coroq"), "Coroq.exe", "");
+        put(&d.join("Coroq"), "coroq-files.json", "{}");
+        put(&d.join("Coroq"), "RELEASE_NOTES.md", "# Coroq 1.5.1\n");
+        put(&d.join("Darner"), "darner.exe", "");
+        put(&d.join("Darner"), ".vi-tools/installed.txt", "v2026.12.24.04");
+        // The game it makes, a loose one in a folder of other things, and one beside the game: no builds.
+        put(&d.join("Builds").join("native"), "darner.exe", "");
+        put(&d.join("Downloads"), "darner.exe", "");
+        put(&d.join("Game"), "darner.exe", "");
+        put(&d.join("Game"), ".vi-tools/installed.txt", "v2026.12.24.04");
+        put(&d.join("Game"), install::GAME_EXE, "");
         put(&d.join("other"), "bin/larp.exe", "");
         let found: Vec<(Kind, Option<String>)> = scan(&[d.clone()]).into_iter().map(|b| (b.kind, b.installed())).collect();
         let v = |s: &str| Some(s.to_string());
-        assert_eq!(found, [(Kind::LarpCity, v("v1.3.1")), (Kind::Vodka, v("0.7.7")), (Kind::Kelvaroq, v("0.3.1-test.46")), (Kind::LarpMoreBetter, v("v0.6.2"))]);
+        assert_eq!(found, [(Kind::LarpCity, v("v1.3.1")), (Kind::Vodka, v("0.7.7")), (Kind::Kelvaroq, v("0.3.1-test.46")), (Kind::LarpMoreBetter, v("v0.6.2")), (Kind::Coroq, v("1.5.1")), (Kind::Darner, v("v2026.12.24.04"))]);
         assert!(same_version("v0.7.7", "0.7.7") && !same_version("v0.7.7", "0.7.6"));
         let _ = fs::remove_dir_all(&d);
     }
@@ -1274,6 +1431,48 @@ mod tests {
         assert!(!s.owns("https://git.gtahub.st.evil.example/larp-more-better/larp-more-better/releases/download/x.zip"));
         assert!(!Kind::Kelvaroq.source().owns("http://github.com/fablinoo/kelvaroq/releases/download/x.zip"));
         assert_eq!(s.page("git.gtahub.st", "v0.6.3"), "https://git.gtahub.st/larp-more-better/larp-more-better/releases/tag/v0.6.3");
+    }
+
+    /// Darner's file as Radicle names it, and Coroq's SHA256SUMS.txt, which is no release file.
+    #[test]
+    fn finds_the_hashes_of_darner_and_coroq() {
+        assert_eq!(cid(blake3::hash(b"").as_bytes()), "bafkr4ifpcne3t5pzugtkaqcn5i3nzskjtpfslsnnyejlpte2spfoihzsmi");
+        let list = serde_json::json!([{ "artifacts": [
+            { "cid": "good", "name": "darner.exe", "metadata": { "sizeBytes": 5 }, "redactions": [] },
+            { "cid": "withdrawn", "name": "darner.exe", "metadata": { "sizeBytes": 5 }, "redactions": [{}] },
+            { "cid": "older", "name": "darner.exe", "metadata": { "sizeBytes": 4 }, "redactions": [] },
+        ]}]);
+        let a = |name: &str, url: &str| Asset { name: name.into(), size: 5, browser_download_url: url.into(), digest: None };
+        assert_eq!(cids_in(&list, &a("darner.exe", "")), ["good"]);
+
+        let sums = |url: &str| Kind::Coroq.source().sums(&Release { tag_name: "v1".into(), name: None, prerelease: false, draft: false, published_at: None, body: None, assets: vec![a("SHA256SUMS.txt", url)] });
+        assert!(sums("https://git.gtahub.st/InternalEXE/coroq/raw/branch/downloads/v1/SHA256SUMS.txt").is_some());
+        assert!(sums("https://git.gtahub.st/someone/coroq/raw/branch/downloads/v1/SHA256SUMS.txt").is_none());
+        assert!(sums("https://git.gtahub.st/InternalEXE/coroq/raw/branch/someone/v1/SHA256SUMS.txt").is_none());
+        for x in ["..", "%2e%2e", "%2E."] {
+            assert!(sums(&format!("https://git.gtahub.st/InternalEXE/coroq/releases/download/{x}/{x}/{x}/someone/x/SHA256SUMS.txt")).is_none());
+        }
+    }
+
+    /// Darner's update from its wrapped program, then a rollback: what it made itself and the player's files stay.
+    #[test]
+    fn updates_darner_and_rolls_back() {
+        let root = tmp("darner");
+        let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
+        let b = Build::fixed(Kind::Darner, root.clone());
+        for (tag, text) in [("v1", "one"), ("v2", "two")] {
+            put(&root, "pack/darner.exe", text);
+            wrap(&root.join("pack/darner.exe"), &root.join("pack/darner.zip")).unwrap();
+            install_zip(&b, &root.join("pack/darner.zip"), tag, &w).unwrap();
+            put(&root, "native/render.pack", "made here");
+            put(&root, "game-dir.txt", "mine");
+        }
+        assert_eq!((b.installed().as_deref(), Kind::detect(&root)), (Some("v2"), Some(Kind::Darner)));
+        roll_back(&b, &w).unwrap();
+        let read = |p: &str| fs::read_to_string(root.join(p)).unwrap();
+        assert_eq!((read("darner.exe").as_str(), b.installed().as_deref()), ("one", Some("v1")));
+        assert_eq!((read("native/render.pack").as_str(), read("game-dir.txt").as_str()), ("made here", "mine"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1364,7 +1563,7 @@ mod tests {
         assert!(root.join("bin/shader-replace/MANIFEST.json").is_file());
         assert_eq!(fs::read_to_string(root.join("options.ini")).unwrap(), "mine");
         assert!(root.join("data/7952987A/saves/x").is_file());
-        assert_eq!(b.starts()[0].1, Start::Exe(root.join("larp-launcher.exe"), vec!["--play"]));
+        assert_eq!(b.starts()[0].1, Start::Exe(root.join("larp-launcher.exe"), vec!["--play".into()]));
 
         roll_back(&b, &w).unwrap();
         assert_eq!(b.installed().as_deref(), Some("v0.6.3"));
@@ -1476,6 +1675,8 @@ mod tests {
         assert_eq!(user_data(Kind::Vodka, &[Kind::LarpCity]), [("LOCALAPPDATA", "app.skuza.vodka"), ("APPDATA", "app.skuza.vodka")]);
         assert_eq!(user_data(Kind::LarpCity, &[Kind::Kelvaroq]), [("LOCALAPPDATA", "larp")]);
         assert!(user_data(Kind::LarpCity, &[Kind::Custom]).is_empty());
+        assert_eq!(user_data(Kind::Darner, &[]), [("LOCALAPPDATA", "darner")]);
+        assert_eq!(user_data(Kind::LarpCity, &[Kind::Coroq, Kind::Darner]), [("LOCALAPPDATA", "larp")]);
         assert!(within(Path::new("E:/b/LARP/x"), Path::new("E:\\B\\Larp")) && !within(Path::new("E:\\b\\Larp2"), Path::new("E:\\b\\Larp")));
         let _ = fs::remove_dir_all(&d);
     }
@@ -1605,7 +1806,7 @@ mod tests {
     #[ignore]
     fn live_sources() {
         let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
-        for k in [Kind::Vodka, Kind::Tequila, Kind::Kelvaroq, Kind::LarpMoreBetter] {
+        for k in [Kind::Tequila, Kind::Kelvaroq, Kind::LarpMoreBetter, Kind::Coroq, Kind::Darner] {
             let (host, v) = fetch_releases(k.source(), &w).unwrap();
             let a = k.asset(&v[0]).expect("Windows zip");
             println!("{} from {host}: {} {} {:?}", k.name(), v[0].tag_name, a.name, a.digest);

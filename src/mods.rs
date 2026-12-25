@@ -1,7 +1,8 @@
 //! Kerosene (github.com/ACDevkit/Kerosene) in every build at once. For both larps, Vodka
 //! and Tequila the release's own install.bat puts it in place, as Kerosene's update.bat does (loader, SDL3, second
 //! copies, backups). Kerosene's installer does not know Kelvaroq, which loads ViceHook.dll from
-//! %LOCALAPPDATA%\Kelvaroq\mods (Kelvaroq's Mods page): there the files of the zip's mods folder are
+//! %LOCALAPPDATA%\Kelvaroq\mods (Kelvaroq's Mods page), and for Darner it wants another zip with the same mods folder
+//! (%LOCALAPPDATA%\darner\mods): there the files of the zip's mods folder are
 //! copied over, the player's own Kerosene files (settings, outfits, bookmarks) stay, as the zip has none.
 use std::fs::{self, File};
 use std::io::Read;
@@ -34,18 +35,19 @@ pub struct Target {
 
 impl Target {
     fn by_installer(&self) -> bool {
-        self.build.kind != Kind::Kelvaroq
+        !matches!(self.build.kind, Kind::Kelvaroq | Kind::Darner)
     }
 }
 
 pub fn targets(builds: &[Build]) -> Vec<Target> {
     builds
         .iter()
-        // Kerosene knows the larps, Vodka, Tequila (from 0.15.0 on) and (by hand) Kelvaroq, not the projects added by link.
-        .filter(|b| b.kind != Kind::Custom)
+        // Kerosene knows the larps, Vodka, Tequila (from 0.15.0 on) (by hand) Kelvaroq and Darner, not the projects added by link.
+        // Coroq turns a mod on only in its own launcher, and Kerosene does not name it.
+        .filter(|b| !matches!(b.kind, Kind::Custom | Kind::Coroq))
         .map(|b| {
             let mods = match b.kind {
-                Kind::Kelvaroq => std::env::var_os("LOCALAPPDATA").map_or_else(|| b.dir.join("mods"), |l| PathBuf::from(l).join("Kelvaroq").join("mods")),
+                Kind::Kelvaroq | Kind::Darner => std::env::var_os("LOCALAPPDATA").map_or_else(|| b.dir.join("mods"), |l| PathBuf::from(l).join(b.kind.name()).join("mods")),
                 _ => b.dir.join("mods"),
             };
             let version = fs::read_to_string(mods.join("Kerosene").join("version.txt")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());

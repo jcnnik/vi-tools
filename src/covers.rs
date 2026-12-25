@@ -27,6 +27,8 @@ fn panel(kind: Kind) -> (u32, u32, u32, u32) {
         Kind::Tequila => (394, 760, 375, 211),
         Kind::Kelvaroq => (842, 850, 316, 178),
         Kind::LarpMoreBetter => (36, 110, 336, 189),
+        Kind::Coroq => (1243, 562, 256, 144),
+        Kind::Darner => (1524, 40, 359, 202),
         Kind::Custom => (1524, 605, 359, 202),
     }
 }
@@ -61,7 +63,7 @@ mod tests {
 
     #[test]
     fn panels_are_wide_and_inside_the_splash() {
-        for k in [Kind::LarpCity, Kind::Vodka, Kind::Tequila, Kind::Kelvaroq, Kind::LarpMoreBetter, Kind::Custom] {
+        for k in [Kind::LarpCity, Kind::Vodka, Kind::Tequila, Kind::Kelvaroq, Kind::LarpMoreBetter, Kind::Coroq, Kind::Darner, Kind::Custom] {
             let (x, y, w, h) = panel(k);
             assert!(x + w <= SPLASH_SIZE.0 && y + h <= SPLASH_SIZE.1, "{}", k.name());
             assert!((w as f32 / h as f32 - 16.0 / 9.0).abs() < 0.02, "{}", k.name());

@@ -41,6 +41,8 @@ pub enum Event {
     BuildDisk(std::path::PathBuf, crate::builds::Disk),
     /// The builds' cover pictures.
     Covers(Vec<crate::covers::Cover>),
+    /// What each build that can be made from its source lacks on this PC.
+    Tools(Vec<(crate::builds::Kind, Vec<&'static str>)>),
     /// Kerosene's release list.
     ModReleases(Result<(String, Vec<Release>), String>),
     Fg(FgStatus),

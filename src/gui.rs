@@ -20,6 +20,7 @@ use crate::mods;
 use crate::nv::{self, Change, Gsync};
 use crate::saves::{self, Saves};
 use crate::setup;
+use crate::source;
 use crate::task::{Event, Level, Question, Worker, R};
 use crate::update;
 
@@ -310,7 +311,7 @@ fn nav_item(ui: &mut egui::Ui, act: &mut Vec<Action>, t: Tab, name: &str, on: bo
             });
         });
     });
-    let resp = ui.interact(r.response.rect, egui::Id::unique(("nav", name, indent)), egui::Sense::click());
+    let resp = ui.interact(r.response.rect, ui.auto_id_with(("nav", name)), egui::Sense::click());
     if !on && resp.hovered() {
         ui.painter().rect_filled(r.response.rect, 7, SURFACE_HOVER.gamma_multiply(0.6));
     }
@@ -326,13 +327,10 @@ fn nav_heading(ui: &mut egui::Ui, text: &str) {
     ui.add_space(2.0);
 }
 
-/// A long path in a table: cut to fit, the whole of it on hover.
-fn path_label(ui: &mut egui::Ui, p: &Path) {
-    let t = p.display().to_string();
-    ui.scope(|ui| {
-        ui.set_max_width(240.0);
-        ui.add(egui::Label::new(RichText::new(&t).font(mono(11.0)).color(FAINT)).truncate()).on_hover_text(&t);
-    });
+const BUILD_HOVER: &str = "Gets the source of the release and builds the programs here. Takes many minutes and several GB while it runs, which are freed afterwards. Coroq also needs more than 12 GB of free memory. An update downloads the finished programs again unless you tick this box. Coroq's own updates and its Repair download them too.";
+
+fn lacks(tools: &[&str]) -> String {
+    format!("To build it here, install first:\n{}\nThen click Check again.", tools.join("\n"))
 }
 
 fn running_badge(ui: &mut egui::Ui, running: &Option<String>) {
@@ -362,6 +360,36 @@ fn ago(t: std::time::SystemTime) -> String {
     }
 }
 
+/// A line of Markdown as plain text: no bold, code or link signs, table cells apart by spaces. None for
+/// the line under a table's head.
+fn plain_md(line: &str) -> Option<String> {
+    let mut t = line.trim().replace("**", "").replace('`', "");
+    if t.starts_with('|') {
+        if t.chars().all(|c| "|-: ".contains(c)) {
+            return None;
+        }
+        t = t.trim_matches('|').split('|').map(str::trim).collect::<Vec<_>>().join("   ");
+    }
+    let mut out = String::new();
+    let mut rest = t.as_str();
+    // [text](url) and ![text](url) to text.
+    while let Some((before, after)) = rest.split_once('[') {
+        match after.split_once("](").and_then(|(text, r)| Some((text, r.split_once(')')?.1))) {
+            Some((text, tail)) if !text.contains('[') => {
+                out.push_str(before.strip_suffix('!').unwrap_or(before));
+                out.push_str(text);
+                rest = tail;
+            }
+            _ => {
+                out.push_str(before);
+                out.push('[');
+                rest = after;
+            }
+        }
+    }
+    Some(out + rest)
+}
+
 /// Release notes: Markdown headings bold, the rest as plain lines.
 fn notes(ui: &mut egui::Ui, body: &str) {
     ui.set_max_width(ui.available_width().min(720.0));
@@ -371,9 +399,10 @@ fn notes(ui: &mut egui::Ui, body: &str) {
             ui.add_space(2.0);
         } else if let Some(h) = t.trim_start().strip_prefix('#') {
             ui.add_space(6.0);
-            ui.label(RichText::new(h.trim_start_matches('#').trim()).font(semibold(13.5)).color(TEXT));
-        } else {
-            ui.add(egui::Label::new(RichText::new(t.replace("**", "").replace('`', "")).color(MUTED)).wrap());
+            ui.add(egui::Label::new(RichText::new(plain_md(h.trim_start_matches('#')).unwrap_or_default()).font(semibold(13.5)).color(TEXT)).wrap());
+        } else if let Some(p) = plain_md(t) {
+            let indent = t.len() - t.trim_start().len();
+            ui.add(egui::Label::new(RichText::new(" ".repeat(indent) + &p).color(MUTED)).wrap());
         }
     }
 }
@@ -501,6 +530,11 @@ enum Action {
     BuildShortcut(usize),
     /// Collects what Uninstall takes away and asks.
     AskUninstall(usize),
+    StartMenu,
+    /// The Install dialog for that release, set to build it here.
+    AskBuild(usize, String),
+    /// Build it here from its source (Coroq, Darner).
+    SetBuild(bool),
     /// Install into a fresh folder (larp-more-better).
     SetFresh(bool),
     /// Opens (Some) or closes the dialog that adds a build.
@@ -510,7 +544,8 @@ enum Action {
     Setup,
     PickGame,
     /// Installs a build from nothing; Vodka asks for its zip.
-    SetupInstall(Kind),
+    /// The kind, and whether to build it here.
+    SetupInstall(Kind, bool),
     SetupKerosene(bool),
     FgApply,
     FgRevert,
@@ -566,6 +601,12 @@ struct App {
     announced: usize,
     /// The Install dialog's "fresh folder" box.
     fresh: bool,
+    /// Whether VI Tools has its entry in the Start menu.
+    in_start_menu: bool,
+    /// The Install dialog's "Build it on this PC" box.
+    build: bool,
+    /// What the builds that can be made from source lack here; empty until it is known.
+    tools: Vec<(Kind, Vec<&'static str>)>,
     ask: Option<Ask>,
     /// The folder with the game files, for new builds.
     game_files: Option<PathBuf>,
@@ -651,6 +692,9 @@ impl App {
             releases_checked: std::time::Instant::now(),
             announced: 0,
             fresh: false,
+            in_start_menu: install::in_start_menu(),
+            build: false,
+            tools: Vec::new(),
             ask: None,
             game_files: None,
             setup: false,
@@ -707,6 +751,7 @@ impl App {
             app.check_self(false);
         }
         app.rescan();
+        app.check_tools();
         app
     }
 
@@ -724,6 +769,11 @@ impl App {
         self.load_covers();
         self.check_all();
         self.check_releases();
+    }
+
+    fn check_tools(&self) {
+        self.w.spawn_quiet(|_| source::clean());
+        self.w.spawn_quiet(|w| w.send(Event::Tools(source::KINDS.map(|k| (k, source::missing(k))).to_vec())));
     }
 
     /// Looks for the game's splash picture where the builds are and where they expect the game.
@@ -950,6 +1000,7 @@ impl App {
                     self.releases_err = Some(e);
                 }
                 Event::Ask(q) => self.question = Some(q),
+                Event::Tools(v) => self.tools = v,
                 Event::Covers(v) => {
                     let tex = |k: Kind, size: &str, i| self.w.ctx.load_texture(format!("cover-{}-{size}", k.name()), i, egui::TextureOptions::LINEAR);
                     self.covers = v.into_iter().map(|c| (c.kind, tex(c.kind, "small", c.small), tex(c.kind, "large", c.large))).collect();
@@ -1157,7 +1208,7 @@ impl App {
                 self.game_files = Some(game);
                 self.load_covers();
             }
-            Action::SetupInstall(kind) => {
+            Action::SetupInstall(kind, build) => {
                 let Some(game) = self.game_files.clone() else { return };
                 let zip = if kind.discontinued() {
                     let Some(z) = pick_zip() else { return };
@@ -1167,10 +1218,11 @@ impl App {
                 };
                 let dir = self.use_builds_dir();
                 let kerosene = self.kerosene_newest().filter(|_| self.setup_kerosene).cloned();
-                self.busy = Some(format!("Installing {}", kind.name()));
-                self.w.spawn("Setup", move |w| setup::install(kind, &dir, &game, zip.as_deref(), kerosene.as_ref(), w));
+                self.busy = Some(format!("{} {}", if build { "Building" } else { "Installing" }, kind.name()));
+                self.w.spawn("Setup", move |w| setup::install(kind, build, &dir, &game, zip.as_deref(), kerosene.as_ref(), w));
             }
             Action::CheckAll => {
+                self.check_tools();
                 self.check_all();
                 self.check_releases();
             }
@@ -1250,8 +1302,21 @@ impl App {
                     let minor = |v: &str| v.trim_start_matches('v').split('.').take(2).collect::<Vec<_>>().join(".");
                     self.fresh = self.view(*i).is_some_and(|v| v.b.kind == Kind::LarpMoreBetter && v.installed.as_deref().is_some_and(|x| minor(x) != minor(tag)));
                 }
+                self.build = false;
                 self.ask = a;
             }
+            Action::StartMenu => match install::add_to_start_menu() {
+                Ok(s) => {
+                    self.in_start_menu = true;
+                    self.log(Level::Ok, s);
+                }
+                Err(e) => self.log(Level::Error, format!("Start menu: {e}")),
+            },
+            Action::AskBuild(i, tag) => {
+                self.build = true;
+                self.ask = Some(Ask::Install(i, tag));
+            }
+            Action::SetBuild(on) => self.build = on,
             Action::SetFresh(f) => self.fresh = f,
             Action::Confirmed => match self.ask.take() {
                 Some(Ask::Install(i, tag)) => {
@@ -1259,10 +1324,17 @@ impl App {
                     let Some(Ok((_, list))) = &v.releases else { return };
                     let (b, list) = (v.b.clone(), list.clone());
                     let fresh = self.fresh && b.kind == Kind::LarpMoreBetter;
-                    self.busy = Some(format!("Installing {} {tag}", b.name()));
+                    let build = self.build && self.lacking(b.kind).is_some_and(|m| m.is_empty());
+                    self.busy = Some(format!("{} {} {tag}", if build { "Building" } else { "Installing" }, b.name()));
                     self.w.spawn(&format!("{} install", b.name()), move |w| {
                         let rel = list.iter().find(|r| r.tag_name == tag).ok_or("release not found")?;
-                        if fresh { builds::install_fresh(&b, rel, w) } else { builds::install(&b, rel, w) }
+                        if build {
+                            source::install(&b, rel, w)
+                        } else if fresh {
+                            builds::install_fresh(&b, rel, w)
+                        } else {
+                            builds::install(&b, rel, w)
+                        }
                     });
                 }
                 Some(Ask::RollBack(i)) => {
@@ -1504,6 +1576,9 @@ impl App {
                 act.push(Action::Nv(t, Change { heap_mb: None, gsync_off: Some(true) }));
             }
         }
+        if !self.in_start_menu && ui.add(ghost("Add to Start menu")).on_hover_text("Puts VI Tools into the Windows Start menu").clicked() {
+            act.push(Action::StartMenu);
+        }
         if !self.tab.larp() {
             if ui.add_enabled(self.busy.is_none(), ghost("Check again")).clicked() {
                 act.push(Action::CheckAll);
@@ -1550,7 +1625,7 @@ impl App {
         if let Some((i, v)) = self.builds.iter().enumerate().find(|(_, v)| v.b.kind == Kind::LarpCity) {
             ui.horizontal(|ui| {
                 self.start_buttons(ui, act, &v.b, false);
-                if ui.add(ghost("Desktop shortcut")).on_hover_text("GTA VI.lnk on the desktop and in the Start menu").clicked() {
+                if ui.add_enabled(self.busy.is_none(), ghost("Desktop shortcut")).on_hover_text("GTA VI.lnk on the desktop and in the Start menu").clicked() {
                     act.push(Action::Shortcut);
                 }
                 self.uninstall_button(ui, act, i);
@@ -1850,7 +1925,7 @@ impl App {
         v
     }
 
-    /// The state of a build's NVIDIA profile; Kelvaroq's heap is its launcher's business.
+    /// The state of a build's NVIDIA profile; the heap of Kelvaroq and Coroq is their launcher's business.
     fn nv_tone(&self, nv: &Option<Result<Option<nv::Status>, String>>, sets_heap: bool) -> (Tone, &'static str) {
         if !self.has_nvidia() {
             return (Tone::Quiet, "No NVIDIA card");
@@ -1929,7 +2004,7 @@ impl App {
         if sets_heap {
             ui.label(RichText::new(format!("{rec} MiB is recommended for this card (2048 MiB from 12 GB of VRAM, 1024 MiB below).")).color(MUTED));
             let cur = status.and_then(|s| s.heap_mb()).and_then(|mb| nv::SIZES_MB.iter().position(|&x| x == mb));
-            let labels: Vec<String> = nv::SIZES_MB.iter().map(|mb| if *mb == rec { format!("{mb} MiB, recommended") } else { format!("{mb} MiB") }).collect();
+            let labels: Vec<String> = nv::SIZES_MB.iter().map(|mb| format!("{mb} MiB")).collect();
             let opts: Vec<&str> = labels.iter().map(String::as_str).collect();
             let rec_i = nv::SIZES_MB.iter().position(|&x| x == rec);
             if let Some(i) = segmented_rec(ui, idle, &opts, cur, rec_i) {
@@ -1939,7 +2014,7 @@ impl App {
                 todo_note(ui, &format!("Not set yet: click the orange {rec} MiB button."));
             }
         } else {
-            ui.label(RichText::new("Kelvaroq's launcher sets the heap of its profile itself and checks it before each game (Settings, Hardware, Recommended NVIDIA profile).").color(MUTED));
+            ui.label(RichText::new(format!("{}'s launcher sets the heap of its profile itself and checks it before each game (in its Settings).", kind.name())).color(MUTED));
         }
         ui.add_space(14.0);
         section(ui, &format!("G-SYNC for {}", target.exes.join(" and ")));
@@ -1948,8 +2023,8 @@ impl App {
         if let Some(i) = segmented(ui, idle, &["On", "Off"], status.map(|_| usize::from(off))) {
             act.push(Action::Nv(target.clone(), Change { heap_mb: None, gsync_off: Some(i == 1) }));
         }
-        if kind == Kind::Kelvaroq {
-            ui.label(RichText::new("Kelvaroq's launcher removes G-SYNC off when it writes its profile again (Apply now, Repair): then set it here again.").size(12.0).color(WARNING));
+        if !sets_heap {
+            ui.label(RichText::new(format!("{}'s launcher removes G-SYNC off when it writes its profile again (Apply now, Repair): then set it here again.", kind.name())).size(12.0).color(WARNING));
         }
         ui.add_space(16.0);
         if let Some(s) = status {
@@ -2307,6 +2382,11 @@ impl App {
         });
     }
 
+    /// The tools missing to make `kind` from its source; None when it cannot be made here or the check still runs.
+    fn lacking(&self, kind: Kind) -> Option<&Vec<&'static str>> {
+        self.tools.iter().find(|(k, _)| *k == kind).map(|(_, m)| m)
+    }
+
     fn setup_row(&self, ui: &mut egui::Ui, act: &mut Vec<Action>, kind: Kind, idle: bool) {
         const HEIGHT: f32 = 72.0;
         let have = self.builds.iter().any(|v| v.b.kind == kind);
@@ -2334,8 +2414,15 @@ impl App {
                         return;
                     }
                     let b = if kind.discontinued() { secondary("Choose zip") } else { primary("Install") };
-                    if ui.add_enabled(idle && self.game_files.is_some(), b.min_size(vec2(96.0, 32.0))).on_disabled_hover_text("Choose your game files first").clicked() {
-                        act.push(Action::SetupInstall(kind));
+                    let ready = idle && self.game_files.is_some();
+                    if ui.add_enabled(ready, b.min_size(vec2(96.0, 32.0))).on_disabled_hover_text("Choose your game files first").clicked() {
+                        act.push(Action::SetupInstall(kind, false));
+                    }
+                    if let Some(lack) = self.lacking(kind) {
+                        let why = if lack.is_empty() { "Choose your game files first".to_string() } else { lacks(lack) };
+                        if ui.add_enabled(ready && lack.is_empty(), secondary("Build here").min_size(vec2(96.0, 32.0))).on_hover_text(BUILD_HOVER).on_disabled_hover_text(why).clicked() {
+                            act.push(Action::SetupInstall(kind, true));
+                        }
                     }
                 });
             });
@@ -2357,7 +2444,8 @@ impl App {
     /// Play and Launcher; `first`: only the first way, as "Play".
     fn start_buttons(&self, ui: &mut egui::Ui, act: &mut Vec<Action>, b: &Build, first: bool) {
         let starts = b.starts();
-        let running = self.builds.iter().any(|v| v.b == *b && v.running.is_some());
+        // Darner stays in the background to prepare shaders after a game, and only its next start ends that.
+        let running = b.kind != Kind::Darner && self.builds.iter().any(|v| v.b == *b && v.running.is_some());
         for (n, (label, s)) in starts.iter().enumerate().take(if first { 1 } else { starts.len() }) {
             let label = if first && label.starts_with("Play") { "Play" } else { label };
             let button = if n == 0 { primary(label) } else { secondary(label) };
@@ -2505,6 +2593,9 @@ impl App {
         if !custom.is_empty() {
             ui.label(RichText::new(format!("Not for {}: VI Tools does not know how builds added by link load mods.", custom.join(", "))).size(12.0).color(FAINT));
         }
+        if self.builds.iter().any(|v| v.b.kind == Kind::Coroq) {
+            ui.label(RichText::new("Not for Coroq: Kerosene does not support it.").size(12.0).color(FAINT));
+        }
         let outdated = self.kerosene_outdated();
         if !outdated.is_empty() {
             ui.add_space(8.0);
@@ -2524,7 +2615,7 @@ impl App {
             }
         });
         ui.label(
-            RichText::new("Larp, Vodka and larp-more-better: the release's own install.bat puts Kerosene in place (loader, SDL3, second copies), and keeps what it replaces in Kerosene-backup. Kelvaroq: its installer does not know it, so VI Tools copies the mods folder into %LOCALAPPDATA%\\Kelvaroq\\mods, where Kelvaroq loads ViceHook.dll. Your settings, outfits and bookmarks stay: the zip has none.")
+            RichText::new("Larp, Vodka and larp-more-better: the release's own install.bat puts Kerosene in place (loader, SDL3, second copies), and keeps what it replaces in Kerosene-backup. Kelvaroq: its installer does not know it, so VI Tools copies the mods folder into %LOCALAPPDATA%\\Kelvaroq\\mods, where Kelvaroq loads ViceHook.dll. Darner loads it the same way from %LOCALAPPDATA%\\darner\\mods. Your settings, outfits and bookmarks stay: the zip has none.")
                 .size(12.0)
                 .color(FAINT),
         );
@@ -2542,11 +2633,12 @@ impl App {
 
     fn saves_state(&self, s: &Saves) -> (Tone, &'static str) {
         let Some(n) = self.saves_newest().map(|i| &self.saves[i]) else { return (Tone::Quiet, "No saves") };
+        let same = |s: &Saves| s.newest == n.newest && s.files == n.files;
         match s.newest {
             None => (Tone::Warn, "No saves"),
-            _ if std::ptr::eq(s, n) => (Tone::Good, "Newest"),
-            t if t == n.newest && s.files == n.files => (Tone::Good, "Same"),
-            _ => (Tone::Warn, "Older"),
+            _ if !same(s) => (Tone::Warn, "Older"),
+            _ if self.saves.len() > 1 && self.saves.iter().all(same) => (Tone::Good, "In sync"),
+            _ => (Tone::Good, "Newest"),
         }
     }
 
@@ -2555,19 +2647,19 @@ impl App {
         let newest = self.saves_newest();
         card(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::Grid::new("saves").num_columns(5).spacing([24.0, 10.0]).show(ui, |ui| {
+            egui::Grid::new("saves").num_columns(3).spacing([20.0, 10.0]).show(ui, |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                for h in ["Build", "Last saved", "Containers", "State", ""] {
+                for h in ["Build", "State", ""] {
                     ui.label(RichText::new(h).size(12.0).color(FAINT));
                 }
                 ui.end_row();
                 for (i, s) in self.saves.iter().enumerate() {
                     ui.vertical(|ui| {
                         ui.label(RichText::new(s.build.name()).font(medium(13.5)).color(TEXT));
-                        path_label(ui, &s.dir);
-                    });
-                    ui.label(RichText::new(s.newest.map_or("-".into(), ago)).font(mono(12.5)).color(TEXT));
-                    ui.label(RichText::new(s.containers.to_string()).font(mono(12.5)).color(TEXT));
+                        ui.label(RichText::new(s.newest.map_or("-".into(), ago)).size(12.0).color(FAINT));
+                    })
+                    .response
+                    .on_hover_text(format!("{} containers in {}", s.containers, s.dir.display()));
                     let (tone, text) = self.saves_state(s);
                     pill(ui, tone, text);
                     ui.horizontal(|ui| {
@@ -2654,7 +2746,7 @@ impl App {
                 page_title(ui, v.b.name(), &v.b.dir.display().to_string());
                 ui.horizontal_wrapped(|ui| {
                     self.start_buttons(ui, act, &v.b, false);
-                    if ui.add(ghost("Desktop shortcut")).on_hover_text(format!("GTA VI ({}).lnk on the desktop, starting it as Play does", v.b.name())).clicked() {
+                    if ui.add_enabled(self.busy.is_none(), ghost("Desktop shortcut")).on_hover_text(format!("GTA VI ({}).lnk on the desktop, starting it as Play does", v.b.name())).clicked() {
                         act.push(Action::BuildShortcut(i));
                     }
                     self.uninstall_button(ui, act, i);
@@ -2733,8 +2825,15 @@ impl App {
                 ui.horizontal(|ui| {
                     let ok = v.b.asset(r).is_some();
                     let label = if ok { format!("Install {}", r.tag_name) } else { "No Windows package".into() };
-                    if ui.add_enabled(self.busy.is_none() && ok && !installed, secondary(label)).clicked() {
+                    let b = ui.add_enabled(self.busy.is_none() && ok && !installed, secondary(label));
+                    let b = if installed { b.on_disabled_hover_text("Installed already") } else { b };
+                    if b.clicked() {
                         act.push(Action::Ask(Some(Ask::Install(i, r.tag_name.clone()))));
+                    }
+                    if let Some(lack) = self.lacking(v.b.kind).filter(|_| ok) {
+                        if ui.add_enabled(self.busy.is_none() && lack.is_empty(), secondary("Build here")).on_hover_text(BUILD_HOVER).on_disabled_hover_text(lacks(lack)).clicked() {
+                            act.push(Action::AskBuild(i, r.tag_name.clone()));
+                        }
                     }
                     ui.hyperlink_to(RichText::new("Release page").color(MUTED), src.page(host, &r.tag_name));
                 });
@@ -2848,6 +2947,7 @@ impl App {
             }
             ui.add_space(4.0);
             ui.add(egui::Label::new(RichText::new(note).size(12.0).color(FAINT)).wrap());
+            let mut building = false;
             if let Ask::Install(i, _) = ask {
                 if self.view(*i).is_some_and(|v| v.b.kind == Kind::LarpMoreBetter) {
                     let mut f = self.fresh;
@@ -2855,10 +2955,20 @@ impl App {
                         act.push(Action::SetFresh(f));
                     }
                 }
+                if let Some(lack) = self.view(*i).and_then(|v| self.lacking(v.b.kind)) {
+                    let mut on = self.build && lack.is_empty();
+                    if ui.add_enabled(lack.is_empty(), egui::Checkbox::new(&mut on, "Build it on this PC from its source")).on_hover_text(BUILD_HOVER).on_disabled_hover_text(lacks(lack)).changed() {
+                        act.push(Action::SetBuild(on));
+                    }
+                    if on {
+                        building = true;
+                        ui.add(egui::Label::new(RichText::new(BUILD_HOVER).size(12.0).color(FAINT)).wrap());
+                    }
+                }
             }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                if ui.add(primary(button)).clicked() {
+                if ui.add(primary(if building { "Build and install" } else { button })).clicked() {
                     act.push(Action::Confirmed);
                 }
                 if ui.add(secondary("Cancel")).clicked() {
@@ -3256,7 +3366,7 @@ impl eframe::App for App {
             .frame(Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).inner_margin(Margin::same(14)))
             .show(ui, |ui| {
                 egui::Panel::bottom("nav_bottom").resizable(false).show_separator_line(false).frame(Frame::new()).show(ui, |ui| self.sidebar_card(ui, &mut act));
-                self.sidebar(ui, &mut act);
+                egui::ScrollArea::vertical().id_salt("nav").auto_shrink([false, false]).show(ui, |ui| self.sidebar(ui, &mut act));
             });
         egui::Panel::bottom("status")
             .resizable(false)
@@ -3298,5 +3408,18 @@ impl eframe::App for App {
         for a in act {
             self.run(a);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain_md;
+
+    #[test]
+    fn reads_markdown_as_text() {
+        let p = |t: &str| plain_md(t).unwrap();
+        assert_eq!(p("| [Setup.exe](https://a/b.exe) | 332 MB |"), "Setup.exe   332 MB");
+        assert_eq!(plain_md("| --- | :-: |"), None);
+        assert_eq!(p("- **New:** `x.dll` [a] and [b](c), ![pic](d)"), "- New: x.dll [a] and b, pic");
     }
 }

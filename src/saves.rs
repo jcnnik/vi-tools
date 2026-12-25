@@ -28,11 +28,12 @@ pub struct Saves {
 }
 
 /// The build's data folder: a data folder inside it if there is one (portable), else where the game
-/// puts it by default. Kelvaroq always uses %LOCALAPPDATA%\Kelvaroq\data.
+/// puts it by default. Kelvaroq, Coroq and Darner always use %LOCALAPPDATA%\<name>\data.
 pub fn data_dir(b: &Build) -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     match b.kind {
-        Kind::Kelvaroq => local.map(|l| l.join("Kelvaroq").join("data")),
+        Kind::Darner => local.map(|l| darner_home(&l.join("darner"), std::env::var_os("DARNER_HOME")).join("data")),
+        Kind::Kelvaroq | Kind::Coroq => local.map(|l| l.join(b.kind.name()).join("data")),
         _ if b.dir.join("data").is_dir() => Some(b.dir.join("data")),
         Kind::Custom => None,
         // A portable one makes its data folder at the first start; else the launcher's profile holds it.
@@ -41,6 +42,12 @@ pub fn data_dir(b: &Build) -> Option<PathBuf> {
         // larp and its forks, Vodka's setup install among them.
         _ => local.map(|l| l.join("larp").join("data")),
     }
+}
+
+/// Darner's folder: the one set in Windows, else the one picked in its F1 menu (folders.txt in the default folder), else the default.
+fn darner_home(default: &Path, set: Option<std::ffi::OsString>) -> PathBuf {
+    let picked = || fs::read_to_string(default.join("folders.txt")).ok()?.lines().rev().find_map(|l| Some(PathBuf::from(l.trim().strip_prefix("DARNER_HOME=")?.trim())));
+    set.map(PathBuf::from).or_else(picked).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| default.to_path_buf())
 }
 
 pub fn read(builds: &[Build]) -> Vec<Saves> {
@@ -183,6 +190,19 @@ fn copy_dir(src: &Path, dst: &Path) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_a_moved_darner_folder() {
+        let d = std::env::temp_dir().join(format!("vi-tools-darner-home-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        assert_eq!(darner_home(&d, None), d);
+        fs::write(d.join("folders.txt"), "# The folders\r\nDARNER_HOME=\r\nDARNER_CACHE_DIR=X:\\c\r\n").unwrap();
+        assert_eq!(darner_home(&d, None), d);
+        fs::write(d.join("folders.txt"), "DARNER_HOME=D:\\My Darner\r\n").unwrap();
+        assert_eq!(darner_home(&d, None), PathBuf::from("D:\\My Darner"));
+        assert_eq!(darner_home(&d, Some("E:\\d".into())), PathBuf::from("E:\\d"));
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn copies_backs_up_and_restores() {
