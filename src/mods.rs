@@ -4,6 +4,8 @@
 //! %LOCALAPPDATA%\Kelvaroq\mods (Kelvaroq's Mods page), and for Darner it wants another zip with the same mods folder
 //! (%LOCALAPPDATA%\darner\mods): there the files of the zip's mods folder are
 //! copied over, the player's own Kerosene files (settings, outfits, bookmarks) stay, as the zip has none.
+//! larp-more-better 0.9 has larp.exe beside bin, where the installer does not look. It loads mods\ViceHook.dll by
+//! itself, and for it the installer only fills the mods folder: there VI Tools copies the files too.
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -35,7 +37,11 @@ pub struct Target {
 
 impl Target {
     fn by_installer(&self) -> bool {
-        !matches!(self.build.kind, Kind::Kelvaroq | Kind::Coroq | Kind::Darner)
+        match self.build.kind {
+            Kind::Kelvaroq | Kind::Coroq | Kind::Darner => false,
+            Kind::LarpMoreBetter => self.build.dir.join("bin").join("larp.exe").is_file(),
+            _ => true,
+        }
     }
 }
 
@@ -52,7 +58,7 @@ pub fn targets(builds: &[Build]) -> Vec<Target> {
             };
             let version = fs::read_to_string(mods.join("Kerosene").join("version.txt")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
             // Both are bin\xinput1_4.dll: Kerosene's installer would stop at larp-mod-loader's.
-            let blocked = (b.kind == Kind::LarpCity && crate::dlc::status(&b.dir).loader)
+            let blocked = (b.kind == Kind::LarpCity && crate::dlc::has_loader(&b.dir))
                 .then(|| "bin\\xinput1_4.dll is larp-mod-loader's (Add-ons on the Game page): remove it there first".to_string());
             Target { build: b.clone(), mods, version, blocked }
         })
@@ -220,6 +226,13 @@ mod tests {
         assert_eq!((t[0].mods.clone(), t[0].version.clone()), (d.join("Vodka").join("mods"), None));
         let t = targets(&[Build::fixed(Kind::Coroq, d.join("Coroq"))]);
         assert!(t[0].mods.ends_with("Coroq/mods") && !t[0].by_installer());
+        // larp-more-better: 0.9 has larp.exe beside bin, 0.8 in it.
+        let lmb = d.join("LMB");
+        let t = targets(&[Build::fixed(Kind::LarpMoreBetter, lmb.clone())]);
+        assert!(t[0].mods == lmb.join("mods") && !t[0].by_installer());
+        fs::create_dir_all(lmb.join("bin")).unwrap();
+        fs::write(lmb.join("bin").join("larp.exe"), "").unwrap();
+        assert!(t[0].by_installer());
         let _ = fs::remove_dir_all(&d);
     }
 

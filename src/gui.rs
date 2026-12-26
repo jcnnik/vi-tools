@@ -21,7 +21,7 @@ use crate::nv::{self, Change, Gsync};
 use crate::saves::{self, Saves};
 use crate::setup;
 use crate::source;
-use crate::task::{Event, Level, Question, Worker, R};
+use crate::task::{Event, Level, Question, Worker, CANCELLED, R};
 use crate::update;
 
 // Zinc, as in Unscene.
@@ -464,6 +464,8 @@ struct BuildView {
     disk: Option<builds::Disk>,
     /// The install a fresh install replaced: its folder and version.
     previous: Option<(PathBuf, String)>,
+    /// larp-more-better's add-ons; None for the other builds.
+    dlc: Option<DlcStatus>,
 }
 
 /// Where an installed version stands in a release list (newest first): the state to show and the
@@ -520,6 +522,8 @@ enum Action {
     QuickInstall(String),
     Install,
     CancelInstall,
+    /// Stops the running download, and with it the job.
+    CancelDownload,
     Answer(bool),
     Nv(nv::Target, Change),
     Ask(Option<Ask>),
@@ -559,6 +563,9 @@ enum Action {
     SetPrompts(&'static str),
     DlcSetup,
     DlcRemove,
+    /// The same for larp-more-better.
+    LmbDlcSetup(usize),
+    LmbDlcRemove(usize),
     Shortcut,
     PickRoot,
     UseRoot,
@@ -760,7 +767,7 @@ impl App {
     fn rescan(&mut self) {
         let found = builds::scan(&self.bases);
         self.root = found.iter().find(|b| b.kind == Kind::LarpCity).map(|b| b.dir.clone());
-        self.builds = found.into_iter().map(|b| BuildView { b, installed: None, releases: None, nv: None, rollback: None, running: None, disk: None, previous: None }).collect();
+        self.builds = found.into_iter().map(|b| BuildView { b, installed: None, releases: None, nv: None, rollback: None, running: None, disk: None, previous: None, dlc: None }).collect();
         self.root_input = self.bases.first().map_or(String::new(), |d| d.display().to_string());
         if matches!(self.tab, Tab::Build(_)) || (self.tab.larp() && self.root.is_none()) {
             self.tab = Tab::Library;
@@ -903,6 +910,7 @@ impl App {
         for v in &mut self.builds {
             v.installed = v.b.installed();
             v.previous = builds::previous(&v.b);
+            v.dlc = (v.b.kind == Kind::LarpMoreBetter).then(|| dlc::lmb_status(&v.b.dir));
             let (dir, b) = (v.b.dir.clone(), v.b.clone());
             self.w.spawn_quiet(move |w| w.send(Event::BuildDisk(dir, builds::disk(&b))));
             if v.b.kind == Kind::LarpCity {
@@ -1085,6 +1093,7 @@ impl App {
                     }
                     match r {
                         Ok(s) => self.log(Level::Ok, format!("{label}: {s}")),
+                        Err(e) if e == CANCELLED => self.log(Level::Warn, format!("{label}: {e}")),
                         Err(e) => {
                             self.log(Level::Error, format!("{label}: {e}"));
                             self.log_open = true;
@@ -1252,6 +1261,7 @@ impl App {
                 self.confirm = true;
             }
             Action::CancelInstall => self.confirm = false,
+            Action::CancelDownload => self.w.cancel(),
             Action::Install => {
                 self.confirm = false;
                 let (Some(root), Some(rs), Some(g), Some(tag)) = (self.root.clone(), self.releases.clone(), self.gpu, self.sel.clone()) else { return };
@@ -1372,6 +1382,10 @@ impl App {
                     self.w.spawn("Update all", move |w| {
                         let (mut done, mut failed) = (Vec::new(), Vec::new());
                         for (line, job) in jobs {
+                            if w.cancelled() {
+                                failed.push(line);
+                                continue;
+                            }
                             w.log(format!("Update all: {line}"));
                             match job(w) {
                                 Ok(s) => {
@@ -1383,6 +1397,9 @@ impl App {
                                     failed.push(line);
                                 }
                             }
+                        }
+                        if w.cancelled() {
+                            return Err(format!("{} updated, then cancelled. Not updated: {}", done.len(), failed.join("; ")).into());
                         }
                         match failed.is_empty() {
                             true => Ok(format!("{} updated", done.len())),
@@ -1472,6 +1489,16 @@ impl App {
                 let Some(root) = self.root.clone() else { return };
                 self.busy = Some("Removing the add-on loader".into());
                 self.w.spawn("Add-ons", move |_| dlc::remove(&root));
+            }
+            Action::LmbDlcSetup(i) => {
+                let Some(dir) = self.view(i).map(|v| v.b.dir.clone()) else { return };
+                self.busy = Some("Setting up add-ons".into());
+                self.w.spawn("Add-ons", move |w| dlc::lmb_setup(&dir, w));
+            }
+            Action::LmbDlcRemove(i) => {
+                let Some(dir) = self.view(i).map(|v| v.b.dir.clone()) else { return };
+                self.busy = Some("Removing the add-on plugin".into());
+                self.w.spawn("Add-ons", move |_| dlc::lmb_remove(&dir));
             }
             Action::PickGameDir => {
                 if let Some(d) = pick_folder() {
@@ -2624,7 +2651,7 @@ impl App {
             }
         });
         ui.label(
-            RichText::new("Larp, Vodka and larp-more-better: the release's own install.bat puts Kerosene in place (loader, SDL3, second copies), and keeps what it replaces in Kerosene-backup. Kelvaroq: its installer does not know it, so VI Tools copies the mods folder into %LOCALAPPDATA%\\Kelvaroq\\mods, where Kelvaroq loads ViceHook.dll. Darner loads it the same way from %LOCALAPPDATA%\\darner\\mods, and Coroq from %LOCALAPPDATA%\\Coroq\\mods once ViceHook.dll is on in its Mods tab. Your settings, outfits and bookmarks stay: the zip has none.")
+            RichText::new("Larp, Vodka and larp-more-better: the release's own install.bat puts Kerosene in place (loader, SDL3, second copies), and keeps what it replaces in Kerosene-backup. larp-more-better 0.9: VI Tools copies the mods folder itself, because the installer looks for bin\\larp.exe. Kelvaroq: its installer does not know it, so VI Tools copies the mods folder into %LOCALAPPDATA%\\Kelvaroq\\mods, where Kelvaroq loads ViceHook.dll. Darner loads it the same way from %LOCALAPPDATA%\\darner\\mods, and Coroq from %LOCALAPPDATA%\\Coroq\\mods once ViceHook.dll is on in its Mods tab. Your settings, outfits and bookmarks stay: the zip has none.")
                 .size(12.0)
                 .color(FAINT),
         );
@@ -2635,16 +2662,21 @@ impl App {
         }
     }
 
-    /// The place in `saves` of the build saved last.
+    /// The place in `saves` of the build with the latest progress.
     fn saves_newest(&self) -> Option<usize> {
-        (0..self.saves.len()).filter(|&i| self.saves[i].newest.is_some()).max_by_key(|&i| self.saves[i].newest)
+        saves::latest(&self.saves)
     }
 
     fn saves_state(&self, s: &Saves) -> (Tone, &'static str) {
         let Some(n) = self.saves_newest().map(|i| &self.saves[i]) else { return (Tone::Quiet, "No saves") };
-        let same = |s: &Saves| s.newest == n.newest;
+        let same = |s: &Saves| s.real == n.real && (s.real.is_some() || s.newest == n.newest);
+        if !saves::further(n, std::slice::from_ref(s)).is_empty() {
+            return (Tone::Warn, "Further in the story");
+        }
         match s.newest {
             None => (Tone::Warn, "No saves"),
+            _ if !saves::own(n, std::slice::from_ref(s)).is_empty() => (Tone::Warn, "Own progress"),
+            _ if s.test && s.dir != n.dir => (if same(s) { Tone::Quiet } else { Tone::Warn }, "Short test"),
             _ if !same(s) => (Tone::Warn, "Older"),
             _ if self.saves.len() > 1 && self.saves.iter().all(same) => (Tone::Good, "In sync"),
             _ => (Tone::Good, "Newest"),
@@ -2665,12 +2697,17 @@ impl App {
                 for (i, s) in self.saves.iter().enumerate() {
                     ui.vertical(|ui| {
                         ui.label(RichText::new(s.build.name()).font(medium(13.5)).color(TEXT));
-                        ui.label(RichText::new(s.newest.map_or("-".into(), ago)).size(12.0).color(FAINT));
+                        let when = s.newest.map_or("-".into(), ago);
+                        ui.label(RichText::new(if s.mission.is_empty() { when } else { format!("{}, {when}", s.mission) }).size(12.0).color(FAINT));
                     })
                     .response
                     .on_hover_text(format!("{} containers in {}", s.containers, s.dir.display()));
                     let (tone, text) = self.saves_state(s);
-                    pill(ui, tone, text);
+                    ui.scope(|ui| pill(ui, tone, text)).response.on_hover_text(match text {
+                        "Short test" => format!("The game saved {} time(s) by itself since the last copy: no save by hand, no new mission. That does not count as progress.", s.since),
+                        "Own progress" => "Played since the last copy: copying other saves over these loses it".into(),
+                        _ => format!("Last progress {}", s.real.map_or("-".into(), ago)),
+                    });
                     ui.horizontal(|ui| {
                         if s.files > 0 && ui.add_enabled(self.busy.is_none() && self.saves.len() > 1, secondary("Use everywhere")).on_hover_text("Copies these saves to every other build").clicked() {
                             act.push(Action::Ask(Some(Ask::Saves(i))));
@@ -2690,13 +2727,21 @@ impl App {
             });
             if let Some(n) = newest.filter(|_| self.saves.iter().any(|s| self.saves_state(s).0 == Tone::Warn)) {
                 ui.add_space(8.0);
-                if wide(ui, self.busy.is_none(), attention(format!("Copy the newest saves ({}) to all builds", self.saves[n].build.name()))).clicked() {
+                let last = &self.saves[n];
+                if let Some(f) = saves::further(last, &self.saves).into_iter().max_by_key(|f| f.story) {
+                    let text = format!("{} was saved last (after \"{}\"), but {} is further in the story (after \"{}\"). Pick the saves you want with Use everywhere.", last.build.name(), last.mission, f.build.name(), f.mission);
+                    ui.add(egui::Label::new(RichText::new(text).size(12.5).color(WARNING)).wrap());
+                } else if let own @ [_, ..] = saves::own(last, &self.saves).as_slice() {
+                    let names: Vec<&str> = own.iter().map(|s| s.build.name()).collect();
+                    let text = format!("{} and {} each have progress the other does not. Pick the saves you want with Use everywhere: the ones it replaces go to a backup.", last.build.name(), names.join(", "));
+                    ui.add(egui::Label::new(RichText::new(text).size(12.5).color(WARNING)).wrap());
+                } else if wide(ui, self.busy.is_none(), attention(format!("Copy the newest saves ({}) to all builds", self.saves[n].build.name()))).clicked() {
                     act.push(Action::Ask(Some(Ask::Saves(n))));
                 }
             }
         });
         ui.label(
-            RichText::new("Only the saves folder is copied: each build keeps its settings.ini and menu_style.ini. The saves a build had go to vi-tools-saves-<time> beside its saves folder; VI Tools keeps the last five, and Restore puts the newest back. Builds whose game is running are skipped.")
+            RichText::new("Only the saves folder is copied: each build keeps its settings.ini and menu_style.ini. The saves a build had go to vi-tools-saves-<time> beside its saves folder; VI Tools keeps the last five, and Restore puts the newest back. Builds whose game is running are skipped. A build you only tried for a few minutes shows \"Short test\" and does not count as the newest.")
                 .size(12.0)
                 .color(FAINT),
         );
@@ -2708,6 +2753,32 @@ impl App {
         if ui.add_enabled(idle, ghost("Uninstall")).on_hover_text("The build and what it left elsewhere, into the Recycle Bin").clicked() {
             act.push(Action::AskUninstall(i));
         }
+    }
+
+    fn lmb_addons(&self, ui: &mut egui::Ui, act: &mut Vec<Action>, i: usize, d: &DlcStatus) {
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let (tone, state) = if d.done() { (Tone::Good, "On") } else if d.any() { (Tone::Warn, "Incomplete") } else { (Tone::Quiet, "Off") };
+            Self::card_head(ui, "Add-ons", tone, state);
+            ui.label(RichText::new("larp-more-better's offline store reports every add-on as not owned. This plugin makes it report the game's add-ons as owned, without touching larp.exe.").color(MUTED));
+            ui.add_space(6.0);
+            rows(ui, "lmb_dlc", &[
+                ("Plugin (mods\\xstore-durables.dll)", if d.plugin { "OK" } else { "missing or another version" }.into(), if d.plugin { SUCCESS } else { MUTED }),
+                ("Add-ons", if d.ids { dlc::NAMES.join(", ") } else { "not listed".into() }, if d.ids { SUCCESS } else { MUTED }),
+                ("Last game start", d.valid.map_or("no log yet".into(), |n| format!("{n} add-on checks answered as owned")), if d.valid.unwrap_or(0) > 0 { SUCCESS } else { MUTED }),
+            ]);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let free = self.busy.is_none();
+                if ui.add_enabled(free && !d.done(), primary("Set up")).clicked() {
+                    act.push(Action::LmbDlcSetup(i));
+                }
+                if ui.add_enabled(free && d.any(), secondary("Remove")).clicked() {
+                    act.push(Action::LmbDlcRemove(i));
+                }
+            });
+            ui.label(RichText::new("Takes effect at the next game start. Only for add-ons you own.").size(12.0).color(FAINT));
+        });
     }
 
     fn storage(&self, ui: &mut egui::Ui, act: &mut Vec<Action>, i: usize) {
@@ -2805,6 +2876,10 @@ impl App {
             });
             ui.label(RichText::new(format!("Your settings, saves, cache and mods stay. Replaced files go to {}\\backup.", builds::STATE)).size(12.0).color(FAINT));
         });
+        if let Some(d) = &v.dlc {
+            ui.add_space(12.0);
+            self.lmb_addons(ui, act, i, d);
+        }
         ui.add_space(18.0);
         section(ui, "NVIDIA profile");
         self.nv_controls(ui, act, &v.b, &v.nv);
@@ -2936,11 +3011,20 @@ impl App {
                 Ask::Saves(i) => {
                     let Some(s) = self.saves.get(*i) else { return };
                     let into = self.saves.iter().filter(|t| t.dir != s.dir).map(|t| format!("{}: {}", t.build.name(), t.dir.display())).collect();
+                    let mut note = "Close the games first. The saves each build has now go to vi-tools-saves-<time> beside its saves folder, and Restore puts them back. Settings stay.".to_string();
+                    let further: Vec<String> = saves::further(s, &self.saves).iter().map(|f| format!("{} (after \"{}\")", f.build.name(), f.mission)).collect();
+                    let own: Vec<String> = saves::own(s, &self.saves).iter().filter(|o| o.story <= s.story || s.story == 0).map(|o| format!("{} (last progress {})", o.build.name(), o.real.map_or("-".into(), ago))).collect();
+                    if !own.is_empty() {
+                        note = format!("Careful, these have progress of their own, which only their backups keep: {}.\n\n{note}", own.join(", "));
+                    }
+                    if !further.is_empty() {
+                        note = format!("Careful, you would lose story progress: {} would go back to \"{}\".\n\n{note}", further.join(", "), s.mission);
+                    }
                     (
                         format!("Copy {}'s saves (last saved {}) to all builds?", s.build.name(), s.newest.map_or("-".into(), ago)),
                         into,
-                        "Close the games first. The saves each build has now go to vi-tools-saves-<time> beside its saves folder, and Restore puts them back. Settings stay.".to_string(),
-                        "Copy",
+                        note,
+                        if further.is_empty() && own.is_empty() { "Copy" } else { "Replace anyway" },
                     )
                 }
                 Ask::Restore(i) => {
@@ -3010,7 +3094,7 @@ impl App {
                     format!("{label}  {done} / {total}")
                 };
                 ui.label(RichText::new(text).font(mono(12.0)).color(MUTED));
-                ui.add(egui::ProgressBar::new(f).desired_height(4.0).desired_width((ui.available_width() - 120.0).max(120.0)).fill(SUCCESS).corner_radius(2));
+                ui.add(egui::ProgressBar::new(f).desired_height(4.0).desired_width((ui.available_width() - 200.0).max(120.0)).fill(SUCCESS).corner_radius(2));
             } else if let Some(b) = &self.busy {
                 ui.spinner();
                 ui.label(RichText::new(b).color(MUTED));
@@ -3026,6 +3110,12 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add(ghost(if self.log_open { "Hide log" } else { "Log" })).clicked() {
                     act.push(Action::ToggleLog);
+                }
+                // A stalled download only notices it when its read times out.
+                if self.busy.is_some() && self.w.cancelled() {
+                    ui.label(RichText::new("Cancelling").color(FAINT));
+                } else if self.busy.is_some() && self.w.downloading() && ui.add(secondary("Cancel")).on_hover_text("Stops the download. Nothing is installed from it.").clicked() {
+                    act.push(Action::CancelDownload);
                 }
             });
         });

@@ -1,6 +1,8 @@
 //! Background jobs: they run on their own thread and talk to the window through `Event`s.
 use std::error::Error;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::fgfix::FgStatus;
@@ -8,6 +10,9 @@ use crate::install::{Host, Release};
 use crate::nv;
 
 pub type R<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+/// The error of a job the player cancelled.
+pub const CANCELLED: &str = "cancelled";
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Level {
@@ -59,11 +64,36 @@ pub enum Event {
 pub struct Worker {
     tx: Sender<Event>,
     pub ctx: eframe::egui::Context,
+    cancel: Arc<AtomicBool>,
+    downloading: Arc<AtomicBool>,
 }
 
 impl Worker {
     pub fn new(tx: Sender<Event>, ctx: eframe::egui::Context) -> Self {
-        Self { tx, ctx }
+        Self { tx, ctx, cancel: Arc::default(), downloading: Arc::default() }
+    }
+
+    /// Stops the running job at its download; the next job starts without it.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Relaxed);
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Relaxed)
+    }
+
+    /// An error once the player pressed Cancel.
+    pub fn go_on(&self) -> R<()> {
+        if self.cancelled() { Err(CANCELLED.into()) } else { Ok(()) }
+    }
+
+    /// Whether a download runs, the part of a job that Cancel stops.
+    pub fn downloading(&self) -> bool {
+        self.downloading.load(Relaxed)
+    }
+
+    pub fn set_downloading(&self, on: bool) {
+        self.downloading.store(on, Relaxed);
     }
 
     pub fn send(&self, e: Event) {
@@ -98,6 +128,7 @@ impl Worker {
     pub fn spawn(&self, label: &str, f: impl FnOnce(&Worker) -> R<String> + Send + 'static) {
         let w = self.clone();
         let label = label.to_string();
+        self.cancel.store(false, Relaxed);
         std::thread::spawn(move || {
             let r = f(&w).map_err(|e| e.to_string());
             w.send(Event::Progress(None));

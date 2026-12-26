@@ -143,7 +143,9 @@ pub fn agent() -> &'static ureq::Agent {
             .expect("ring supports the default TLS versions")
             .with_root_certificates(roots)
             .with_no_client_auth();
-        ureq::AgentBuilder::new().tls_config(std::sync::Arc::new(tls)).build()
+        // Per read, not for a whole download: a server that stops sending must not hold a job forever.
+        let quiet = std::time::Duration::from_secs(30);
+        ureq::AgentBuilder::new().tls_config(std::sync::Arc::new(tls)).timeout_read(quiet).timeout_write(quiet).build()
     })
 }
 
@@ -233,14 +235,24 @@ pub fn sha256(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
 
-/// Downloads url into dest unless a file with the wanted SHA-256 is already there, and checks it.
+/// Downloads url into dest unless a file with the wanted SHA-256 is already there, and checks it. The player can cancel it.
 pub fn fetch(url: &str, dest: &Path, want: Option<&str>, size: u64, label: &str, w: &Worker) -> R<()> {
+    w.go_on()?;
+    w.set_downloading(true);
+    let r = fetch_now(url, dest, want, size, label, w);
+    w.set_downloading(false);
+    // Cancelled in its last moment: the file stays for the next try, the job ends.
+    r.and_then(|_| w.go_on())
+}
+
+fn fetch_now(url: &str, dest: &Path, want: Option<&str>, size: u64, label: &str, w: &Worker) -> R<()> {
     let want = want.map(str::to_lowercase);
     if dest.is_file() && want.as_deref().is_some_and(|x| sha256_file(dest).is_ok_and(|h| h == x)) {
         w.log(format!("{label}: already downloaded."));
         return Ok(());
     }
     let tmp = dest.with_extension("part");
+    w.progress(label, 0, size);
     let resp = agent().get(url).set("User-Agent", UA).call()?;
     let total = resp.header("Content-Length").and_then(|s| s.parse().ok()).unwrap_or(size);
     let mut reader = resp.into_reader();
@@ -248,7 +260,15 @@ pub fn fetch(url: &str, dest: &Path, want: Option<&str>, size: u64, label: &str,
     let mut h = Sha256::new();
     let (mut buf, mut done, mut tick) = (vec![0u8; 1 << 16], 0u64, Throttle::new());
     loop {
-        let n = reader.read(&mut buf)?;
+        let read = w.go_on().and_then(|_| reader.read(&mut buf).map_err(|e| format!("{label}: the download stopped ({e})").into()));
+        let n = match read {
+            Ok(n) => n,
+            Err(e) => {
+                drop(out);
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
         if n == 0 {
             break;
         }
@@ -364,25 +384,18 @@ pub fn install(root: &Path, all: &[Release], rel: &Release, gpu: Gpu, installed:
         backup = state.join("backup").join(format!("{from}_to_{}_{n}", rel.tag_name));
     }
     w.log(format!("Unpacking {} ...", new_asset.name));
-    let mut s = apply(root, &zip_path, &mut base, &backup, w)?;
-
-    // Going back: files that installs of newer versions added and this version does not have.
-    if downgrade {
-        for rel_path in added_by_newer(root, all, &rel.tag_name) {
-            if s.seen.contains(&rel_path) || is_protected(&rel_path) {
-                continue;
-            }
-            let p = root.join(&rel_path);
-            if p.is_file() {
-                let dst = backup.join(&rel_path);
-                fs::create_dir_all(dst.parent().unwrap())?;
-                fs::copy(&p, &dst)?;
-                fs::remove_file(&p)?;
-                s.removed += 1;
-            }
-        }
+    let mut s = Summary::default();
+    // The player's own launch.ps1 lines move into it before the files are replaced.
+    let user_ps1 = root.join("user.ps1");
+    let user = if user_ps1.exists() { Some(fs::read(&user_ps1)?) } else { None };
+    if let Err(e) = apply(root, all, rel, &zip_path, &mut base, &backup, downgrade, &mut s, w).and_then(|_| write_journal(&backup, from, &rel.tag_name, full, &s.added_files)) {
+        let e = undo(root, &backup, &s.added_files, &*e);
+        let _ = match user {
+            Some(u) => fs::write(&user_ps1, u),
+            None => fs::remove_file(&user_ps1),
+        };
+        return Err(e);
     }
-    write_journal(&backup, from, &rel.tag_name, full, &s.added_files)?;
     prune_backups(&state.join("backup"));
 
     // Keep only the installed zip: it is the comparison for the next update. Other state files
@@ -434,19 +447,13 @@ struct Summary {
     moved: Vec<String>,
     /// Files the package added (none there before): a rollback takes them away again.
     added_files: Vec<String>,
-    /// Every file of the package, by its path below Larp\.
-    seen: HashSet<String>,
 }
 
 /// Writes the zip's Larp\ files into root. A file both you and the new version changed that could
 /// not be merged is asked about in the window.
-fn apply(root: &Path, zip_path: &Path, base: &mut Base, backup: &Path, w: &Worker) -> R<Summary> {
-    let save = |rel: &str| -> R<()> {
-        let dst = backup.join(rel);
-        fs::create_dir_all(dst.parent().unwrap())?;
-        fs::copy(root.join(rel), dst)?;
-        Ok(())
-    };
+#[allow(clippy::too_many_arguments)]
+fn apply(root: &Path, all: &[Release], to: &Release, zip_path: &Path, base: &mut Base, backup: &Path, downgrade: bool, s: &mut Summary, w: &Worker) -> R<()> {
+    let save = |rel: &str| keep(root, backup, rel);
     let write = |rel: &str, data: &[u8]| -> R<()> {
         let p = root.join(rel);
         fs::create_dir_all(p.parent().unwrap())?;
@@ -454,7 +461,6 @@ fn apply(root: &Path, zip_path: &Path, base: &mut Base, backup: &Path, w: &Worke
     };
 
     let mut zip = ZipArchive::new(File::open(zip_path)?)?;
-    let mut s = Summary::default();
     let mut seen = HashSet::new();
     let mut tick = Throttle::new();
     let count = zip.len() as u64;
@@ -475,11 +481,16 @@ fn apply(root: &Path, zip_path: &Path, base: &mut Base, backup: &Path, w: &Worke
             (r.to_string_lossy().replace('\\', "/"), v)
         };
         seen.insert(rel.clone());
-        let Ok(local) = fs::read(root.join(&rel)) else {
-            write(&rel, &new)?;
-            s.added += 1;
-            s.added_files.push(rel);
-            continue;
+        let local = match fs::read(root.join(&rel)) {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Noted first: an undo has to remove half a file too.
+                s.added_files.push(rel.clone());
+                write(&rel, &new)?;
+                s.added += 1;
+                continue;
+            }
+            Err(e) => return Err(format!("{rel}: {e}").into()),
         };
         if local == new {
             continue;
@@ -504,6 +515,8 @@ fn apply(root: &Path, zip_path: &Path, base: &mut Base, backup: &Path, w: &Worke
             }
         }
         let b = base.get(&rel);
+        // That may have been a download.
+        w.go_on()?;
         // Without a base only scripts count as possibly changed by hand; the rest is the package's.
         let changed_by_you = b.as_ref().map_or(is_script(&rel), |b| *b != local);
         if !changed_by_you {
@@ -555,8 +568,63 @@ fn apply(root: &Path, zip_path: &Path, base: &mut Base, backup: &Path, w: &Worke
             }
         }
     }
-    s.seen = seen;
-    Ok(s)
+    // Going back: files that installs of newer versions added and this version does not have.
+    if downgrade {
+        for rel in added_by_newer(root, all, &to.tag_name) {
+            if !seen.contains(&rel) && !is_protected(&rel) && root.join(&rel).is_file() {
+                save(&rel)?;
+                fs::remove_file(root.join(&rel))?;
+                s.removed += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copies a file an install replaces or removes into its backup.
+pub fn keep(root: &Path, backup: &Path, rel: &str) -> R<()> {
+    let dst = backup.join(rel);
+    fs::create_dir_all(dst.parent().unwrap())?;
+    if let Err(e) = fs::copy(root.join(rel), &dst) {
+        // An undo must never put half a copy back.
+        let _ = fs::remove_file(&dst);
+        return Err(format!("{rel}: {e}").into());
+    }
+    Ok(())
+}
+
+/// Takes an install back that failed on the way: the files it added go, those it replaced or removed
+/// come back from `backup`. Returns the error to report.
+pub fn undo(root: &Path, backup: &Path, added: &[String], why: &dyn std::fmt::Display) -> Box<dyn std::error::Error + Send + Sync> {
+    let mut stuck = Vec::new();
+    // First, as a full disk may be what stopped the install.
+    for rel in added {
+        let p = root.join(rel);
+        match fs::remove_file(&p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => stuck.push(rel.clone()),
+            // The folders it made: remove_dir takes only empty ones.
+            _ => p.ancestors().skip(1).take_while(|d| *d != root).take_while(|d| fs::remove_dir(d).is_ok()).for_each(drop),
+        }
+    }
+    for rel in files_below(backup).into_iter().filter(|r| r != JOURNAL && r != ADDED) {
+        let (old, p) = (backup.join(&rel), root.join(&rel));
+        // A file in use was not changed, and cannot be replaced either.
+        if matches!((fs::read(&old), fs::read(&p)), (Ok(a), Ok(b)) if a == b) {
+            continue;
+        }
+        let _ = fs::create_dir_all(p.parent().unwrap_or(root));
+        crate::fgfix::make_writable(&p);
+        // Moved, not copied: that needs no space.
+        if fs::rename(&old, &p).is_err() && fs::copy(&old, &p).is_err() {
+            stuck.push(rel);
+        }
+    }
+    if stuck.is_empty() {
+        let _ = fs::remove_dir_all(backup);
+        let why = why.to_string();
+        return if why == crate::task::CANCELLED { why.into() } else { format!("{why}. The installed version is as before.").into() };
+    }
+    format!("{why}. Not everything could be put back: {}. The files as they were are in {}", stuck.join(", "), backup.display()).into()
 }
 
 /// Whether `tag` is older than the installed version, by release date.
@@ -1134,6 +1202,53 @@ mod tests {
         let l = read("bin/launch.ps1");
         assert!(!l.contains("user.ps1"));
         assert!(l.contains("$env:LARP_PROMPTS = 'xbox'"), "{l}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A server that sends one byte every 20 ms (`stall`: only one), on a port of its own.
+    fn slow_server(stall: bool) -> String {
+        use std::io::Write;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let _ = s.read(&mut [0; 4096]);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n.");
+            while stall || s.write_all(b".").is_ok() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn cancels_a_download() {
+        let d = std::env::temp_dir().join(format!("vi-tools-cancel-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
+        let (w2, url) = (w.clone(), slow_server(false));
+        std::thread::spawn(move || {
+            while !w2.downloading() {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            w2.cancel();
+        });
+        let e = fetch(&url, &d.join("x.zip"), None, 1_000_000, "x", &w).unwrap_err();
+        assert_eq!(e.to_string(), crate::task::CANCELLED);
+        assert!(!w.downloading() && fs::read_dir(&d).unwrap().next().is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Takes 30 seconds, the time a server may stay silent.
+    #[test]
+    #[ignore]
+    fn gives_up_on_a_silent_server() {
+        let d = std::env::temp_dir().join(format!("vi-tools-silent-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
+        let e = fetch(&slow_server(true), &d.join("x.zip"), None, 1_000_000, "x", &w).unwrap_err().to_string();
+        assert!(e.starts_with("x: the download stopped"), "{e}");
         let _ = fs::remove_dir_all(&d);
     }
 

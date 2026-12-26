@@ -183,7 +183,7 @@ impl Kind {
             Kind::Vodka => &["vodka.exe", "vodka-launcher.exe"],
             Kind::Tequila => &["tequila.exe", "tequila-launcher.exe"],
             Kind::Kelvaroq => &["Kelvaroq.exe", "kelvaroq-desktop.exe", "native/kelvaroq-engine.exe"],
-            Kind::LarpMoreBetter => &["bin/larp.exe", "bin/larp-znver5.exe", "larp-launcher.exe"],
+            Kind::LarpMoreBetter => &["larp.exe", "bin/larp.exe", "bin/larp-znver5.exe", "larp-launcher.exe"],
             Kind::Coroq => &["Coroq.exe", "coroq-desktop.exe", "native/coroq-engine.exe"],
             // The second one is the game itself, which the first makes and starts.
             Kind::Darner => &["darner.exe", "native/darner.exe"],
@@ -191,12 +191,13 @@ impl Kind {
         }
     }
 
-    /// Which build `dir` holds. Both larps have bin\larp.exe: BUILD.txt tells them apart.
+    /// Which build `dir` holds. Both larps have bin\larp.exe: BUILD.txt tells them apart. larp-more-better 0.9 has
+    /// neither: its launcher makes the game's larp.exe from the player's files.
     pub fn detect(dir: &Path) -> Option<Kind> {
         let build = first_line(&dir.join("BUILD.txt")).unwrap_or_default().to_ascii_lowercase();
         if build.starts_with("larpcity") && dir.join("bin").join("larp.exe").is_file() {
             Some(Kind::LarpCity)
-        } else if build.starts_with("larp-more-better") || first_line(&dir.join("bin").join("BUILD.txt")).is_some_and(|l| l.to_ascii_lowercase().starts_with("larpmorebetter")) {
+        } else if build.starts_with("larp-more-better") || (dir.join("larp-launcher.exe").is_file() && dir.join(LMB_MANIFEST).is_file()) || first_line(&dir.join("bin").join("BUILD.txt")).is_some_and(|l| l.to_ascii_lowercase().starts_with("larpmorebetter")) {
             Some(Kind::LarpMoreBetter)
         } else if dir.join("vodka.exe").is_file() {
             Some(Kind::Vodka)
@@ -216,14 +217,12 @@ impl Kind {
     }
 
     /// The version in `dir`, as the build itself names it: "## 0.7.7 - ..." at the top of Vodka's
-    /// CHANGELOG.md, "# Kelvaroq 0.3.1-test.46" in RELEASE_NOTES.md, BUILD.txt for both larps. larp-more-better's bin\version.json
-    /// comes first: from 0.7.0 on its package has no BUILD.txt beside the launcher.
+    /// CHANGELOG.md, "# Kelvaroq 0.3.1-test.46" in RELEASE_NOTES.md, BUILD.txt for both larps. larp-more-better's
+    /// own files come first: from 0.7.0 on its package has no BUILD.txt beside the launcher.
     pub fn installed(self, dir: &Path) -> Option<String> {
         match self {
             Kind::LarpCity => install::installed_tag(dir),
-            Kind::LarpMoreBetter => fs::read(dir.join("bin").join("version.json"))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()?.get("version")?.as_str().map(str::to_string))
+            Kind::LarpMoreBetter => lmb_says(dir, "version", "version")
                 .or_else(|| install::parse_tag(&first_line(&dir.join("BUILD.txt"))?)),
             // The launcher names release candidates ("0.9.0-rc.4"); their CHANGELOG.md says "## 0.9.0" already.
             Kind::Vodka => crate::framegen::product_version(&dir.join("vodka-launcher.exe"))
@@ -259,7 +258,7 @@ impl Kind {
                     || ["launcher-config.json", "launcher-window.json", "bindings.ini", "xinput1_4.dll"].contains(&rel)
             },
             Kind::LarpMoreBetter => |rel| {
-                ["data/", "cache", "logs/", "mods/", "screenshots/", "settings-backup/", "hdrcalibration/", "controls/", ".vi-tools/", "bin/dlssnr/"].iter().any(|p| rel.starts_with(p))
+                ["data/", "cache", "logs/", "mods/", "screenshots/", "settings-backup/", "hdrcalibration/", "controls/", "artwork/", ".vi-tools/", "bin/dlssnr/"].iter().any(|p| rel.starts_with(p))
                     || ["game-dir.txt", "options.ini", "controls.ini", "env.ini", "launcher.ini", "bindings.ini", "user.ps1", "user.env", "lmb.toml", "bin/xinput1_4.dll"].contains(&rel)
             },
             // The package is darner.exe alone; what it makes itself is made again.
@@ -285,10 +284,22 @@ impl Kind {
                 "bin/shader-replace/", "bin/launch.ps1", "bin/launcher.ps1", "bin/configure.ps1", "bin/setup.ps1", "bin/updater.ps1", "bin/buildview.ps1", "bin/display.ps1",
                 "bin/dlssversions.ps1", "bin/gamesettings.ps1", "bin/hdrshots.ps1", "bin/saves.ps1", "bin/tracks.ps1", "configure.cmd", "high-end-pc.cmd", "launcher.cmd",
                 "ps5-pro.cmd", "series-s.cmd", "series-x.cmd", "BUILD.txt",
+                // Going back to 0.8, which has bin\version.json. The rest of an older bin stays: 0.9's launcher needs it until its setup is through.
+                LMB_MANIFEST,
             ],
             _ => &[],
         }
     }
+}
+
+/// What larp-more-better's package says about itself from 0.9 on, beside the launcher.
+const LMB_MANIFEST: &str = "release-manifest.json";
+
+/// A value from larp-more-better's own files: `new` in 0.9's manifest, else `old` in bin\version.json, which an
+/// update from 0.8 leaves there.
+fn lmb_says(dir: &Path, new: &str, old: &str) -> Option<String> {
+    let get = |p: PathBuf, key: &str| serde_json::from_slice::<serde_json::Value>(&fs::read(p).ok()?).ok()?.get(key)?.as_str().map(str::to_string);
+    get(dir.join(LMB_MANIFEST), new).or_else(|| get(dir.join("bin").join("version.json"), old))
 }
 
 fn first_line(p: &Path) -> Option<String> {
@@ -576,8 +587,8 @@ pub fn disk(b: &Build) -> Disk {
         }
     }
     // larp-more-better names its cache by shader epoch: cache-w5-experimental (0.5), cache-v06 (0.6),
-    // then bin\version.json's cache_epoch. Its README says to delete the older ones.
-    let epoch = fs::read(b.dir.join("bin").join("version.json")).ok().and_then(|j| serde_json::from_slice::<serde_json::Value>(&j).ok()?.get("cache_epoch")?.as_str().map(str::to_string));
+    // then by the epoch its own files name. Its README says to delete the older ones.
+    let epoch = lmb_says(&b.dir, "shader_cache_epoch", "cache_epoch");
     for e in fs::read_dir(&b.dir).into_iter().flatten().flatten().filter(|e| e.path().is_dir()) {
         let n = e.file_name().to_string_lossy().to_ascii_lowercase();
         if !n.starts_with("cache") {
@@ -648,7 +659,7 @@ fn user_data(kind: Kind, others: &[Kind]) -> Vec<(&'static str, &'static str)> {
         Kind::Kelvaroq => vec![("LOCALAPPDATA", "Kelvaroq"), ("APPDATA", "Kelvaroq")],
         Kind::Vodka => vec![("LOCALAPPDATA", "app.skuza.vodka"), ("APPDATA", "app.skuza.vodka")],
         Kind::Tequila => vec![("LOCALAPPDATA", "app.tequila.launcher"), ("APPDATA", "app.tequila.launcher")],
-        Kind::LarpMoreBetter => vec![("LOCALAPPDATA", "larp-epoch3-frontier")],
+        Kind::LarpMoreBetter => vec![("LOCALAPPDATA", "larp-epoch3-frontier"), ("LOCALAPPDATA", "larp-more-better")],
         Kind::Coroq => vec![("LOCALAPPDATA", "Coroq"), ("APPDATA", "Coroq")],
         Kind::Darner => vec![("LOCALAPPDATA", "darner")],
         _ => vec![],
@@ -1165,11 +1176,23 @@ pub fn install_zip(b: &Build, zip_path: &Path, tag: &str, w: &Worker) -> R<Strin
         backup = b.backups().join(format!("{from}_to_{}_{n}", tag));
     }
     w.log(format!("Unpacking {} into {} ...", zip_path.file_name().unwrap_or_default().to_string_lossy(), b.dir.display()));
-    let s = apply(&b.dir, zip_path, b.kind, &backup, w)?;
-    fs::write(state.join(VERSION_FILE), tag)?;
-    // The journal names versions as installed() reads them, which a rollback compares with.
-    let to = b.installed().unwrap_or(tag.to_string());
-    install::write_journal(&backup, &from, &to, true, &s.added)?;
+    let version = state.join(VERSION_FILE);
+    let before = fs::read(&version).ok();
+    let mut s = Summary::default();
+    let done = apply(&b.dir, zip_path, b.kind, &backup, &mut s, w).and_then(|_| {
+        fs::write(&version, tag)?;
+        // The journal names versions as installed() reads them, which a rollback compares with.
+        let to = b.installed().unwrap_or(tag.to_string());
+        install::write_journal(&backup, &from, &to, true, &s.added)
+    });
+    if let Err(e) = done {
+        let e = install::undo(&b.dir, &backup, &s.added, &*e);
+        let _ = match before {
+            Some(v) => fs::write(&version, v),
+            None => fs::remove_file(&version),
+        };
+        return Err(e);
+    }
     install::prune_backups(&b.backups());
 
     // Keep only the zip just installed.
@@ -1192,17 +1215,11 @@ struct Summary {
     kept: usize,
 }
 
-fn apply(root: &Path, zip_path: &Path, kind: Kind, backup: &Path, w: &Worker) -> R<Summary> {
-    let save = |rel: &str| -> R<()> {
-        let dst = backup.join(rel);
-        fs::create_dir_all(dst.parent().unwrap())?;
-        fs::copy(root.join(rel), dst)?;
-        Ok(())
-    };
+fn apply(root: &Path, zip_path: &Path, kind: Kind, backup: &Path, s: &mut Summary, w: &Worker) -> R<()> {
+    let save = |rel: &str| install::keep(root, backup, rel);
     let protected = kind.protected();
     let mut zip = ZipArchive::new(File::open(zip_path)?)?;
     let top = common_top(&zip.file_names().map(|n| n.replace('\\', "/")).collect::<Vec<_>>());
-    let mut s = Summary::default();
     let mut seen = HashSet::new();
     let mut tick = Throttle::new();
     let count = zip.len() as u64;
@@ -1231,14 +1248,17 @@ fn apply(root: &Path, zip_path: &Path, kind: Kind, backup: &Path, w: &Worker) ->
             Ok(_) => {
                 save(&rel)?;
                 crate::fgfix::make_writable(&dst);
-                fs::write(&dst, &new)?;
+                fs::write(&dst, &new).map_err(|e| format!("{rel}: {e}"))?;
                 s.replaced += 1;
             }
-            Err(_) => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 fs::create_dir_all(dst.parent().unwrap())?;
-                fs::write(&dst, &new)?;
+                // Noted first: an undo has to remove half a file too.
                 s.added.push(rel);
+                fs::write(&dst, &new)?;
             }
+            // There, but not readable: never taken for a file the install adds.
+            Err(e) => return Err(format!("{rel}: {e}").into()),
         }
     }
     for dir in kind.owned() {
@@ -1250,7 +1270,7 @@ fn apply(root: &Path, zip_path: &Path, kind: Kind, backup: &Path, w: &Worker) ->
             }
         }
     }
-    Ok(s)
+    Ok(())
 }
 
 /// The files below root\dir, by their path below root with forward slashes.
@@ -1310,12 +1330,14 @@ pub fn install_fresh(b: &Build, rel: &Release, w: &Worker) -> R<String> {
     let zip_path = fetch_zip(b, rel, w)?;
     let from = b.installed().unwrap_or("unknown".into());
     let new = b.dir.with_file_name(format!("{}.new", b.dir.file_name().unwrap_or_default().to_string_lossy()));
+    // Removes the new folder, but never with the player's shader caches in it.
+    let discard = || move_caches(&new, &b.dir).and_then(|_| Ok(fs::remove_dir_all(&new)?));
     if new.exists() {
-        fs::remove_dir_all(&new)?;
+        discard()?;
     }
     fs::create_dir_all(&new)?;
     w.log(format!("Unpacking {} into {} ...", zip_path.file_name().unwrap_or_default().to_string_lossy(), new.display()));
-    let unpacked = apply(&new, &zip_path, b.kind, &new.join(STATE).join("unused"), w).and_then(|_| {
+    let unpacked = apply(&new, &zip_path, b.kind, &new.join(STATE).join("unused"), &mut Summary::default(), w).and_then(|_| {
         // The player's files: settings, saves, mods. Caches are moved below, not copied.
         let protected = b.kind.protected();
         let mut n = 0;
@@ -1336,17 +1358,22 @@ pub fn install_fresh(b: &Build, rel: &Release, w: &Worker) -> R<String> {
             return Err(e);
         }
     };
-    let caches = move_caches(&b.dir, &new)?;
+    let caches = match move_caches(&b.dir, &new) {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = discard();
+            return Err(e);
+        }
+    };
     let old = unique(&b.dir.parent().unwrap_or(&b.dir).join(OLD_INSTALLS).join(format!("{} {from}", b.dir.file_name().unwrap_or_default().to_string_lossy())));
     if let Err(e) = swap(&b.dir, &new, &old) {
-        let _ = move_caches(&new, &b.dir);
-        let _ = fs::remove_dir_all(&new);
+        let _ = discard();
         return Err(format!("could not swap the folders ({e}); {} is as before", b.dir.display()).into());
     }
     fs::create_dir_all(b.dir.join(STATE))?;
     fs::write(b.dir.join(STATE).join(VERSION_FILE), &rel.tag_name)?;
     fs::write(b.dir.join(STATE).join(PREVIOUS), format!("{}\n{from}\n", old.display()))?;
-    w.ok(format!("{} {} installed in a fresh folder: {kept} of your files copied, {caches} shader cache(s) moved. {from} is in {}.", b.name(), rel.tag_name, old.display()));
+    w.ok(format!("{} {} installed in a fresh folder: {kept} of your files copied, {caches} folder(s) with shader caches or texture packs moved. {from} is in {}.", b.name(), rel.tag_name, old.display()));
     Ok(format!("{} {} installed fresh", b.name(), rel.tag_name))
 }
 
@@ -1379,11 +1406,13 @@ fn swap(cur: &Path, next: &Path, old: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Moves the cache* folders of `from` into `to` (a rename: same drive, instant). Returns how many.
+/// Moves the cache* folders of `from` and larp-more-better's packs (60 GB of textures its setup made) into `to`
+/// (a rename: same drive, instant). Returns how many.
 fn move_caches(from: &Path, to: &Path) -> R<usize> {
     let mut n = 0;
     for e in fs::read_dir(from)?.flatten() {
-        if e.path().is_dir() && e.file_name().to_string_lossy().to_ascii_lowercase().starts_with("cache") && !to.join(e.file_name()).exists() {
+        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+        if e.path().is_dir() && (name.starts_with("cache") || name == "packs") && !to.join(e.file_name()).exists() {
             fs::rename(e.path(), to.join(e.file_name()))?;
             n += 1;
         }
@@ -1577,6 +1606,41 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// An update that hits a file another program holds: every file, the version and the backups are as before.
+    #[test]
+    #[cfg(windows)]
+    fn undoes_an_install_that_fails() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tmp("undo");
+        let b = Build::fixed(Kind::Vodka, root.clone());
+        for (rel, t) in [("CHANGELOG.md", "## 0.7.6 - x\n"), ("vodka.exe", "exe 6"), ("last.dll", "dll 6"), (".vi-tools/installed.txt", "v0.7.6")] {
+            put(&root, rel, t);
+        }
+        let zip_path = root.join(STATE).join("vodka-win64.zip");
+        let mut z = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+        for (rel, t) in [("CHANGELOG.md", "## 0.7.7 - y\n"), ("vodka.exe", "exe 7"), ("new/deep/a.dll", "new"), ("last.dll", "dll 7")] {
+            z.start_file(rel, zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(t.as_bytes()).unwrap();
+        }
+        z.finish().unwrap();
+        let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
+        let files = || files_below(&root, "").into_iter().map(|f| (fs::read(root.join(&f)).unwrap_or_default(), f)).collect::<std::collections::BTreeSet<_>>();
+        let before = files();
+        // Others may read it (1), or not even that (0).
+        for share in [1, 0] {
+            let held = fs::OpenOptions::new().read(true).share_mode(share).open(root.join("last.dll")).unwrap();
+            let e = install_zip(&b, &zip_path, "v0.7.7", &w).unwrap_err().to_string();
+            drop(held);
+            assert!(e.starts_with("last.dll: "), "{e}");
+            assert!(e.ends_with("as before."), "{e}");
+            assert_eq!(files(), before);
+            assert!(!root.join("new").exists() && b.last_install().is_none());
+        }
+        install_zip(&b, &zip_path, "v0.7.7", &w).unwrap();
+        assert_eq!((b.installed().as_deref(), fs::read_to_string(root.join("last.dll")).unwrap().as_str()), (Some("0.7.7"), "dll 7"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn upgrades_larp_more_better_to_its_new_package() {
         let root = tmp("lmb07");
@@ -1622,6 +1686,50 @@ mod tests {
         assert_eq!(b.installed().as_deref(), Some("v0.6.3"));
         assert_eq!(fs::read_to_string(root.join("bin/shader-replace/a.dxil")).unwrap(), "0.5 pack");
         assert!(root.join("bin/launch.ps1").is_file() && !root.join("larp-launcher.exe").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 0.9 says its version in another file and leaves 0.8's bin in place until its launcher's setup is through.
+    #[test]
+    fn updates_larp_more_better_to_0_9() {
+        let root = tmp("lmb09");
+        put(&root, "bin/BUILD.txt", "LarpMoreBetter 0.8.1 for Windows x64\n");
+        put(&root, "bin/version.json", r#"{"version": "0.8.1", "cache_epoch": "v080-a"}"#);
+        put(&root, "bin/larp.exe", "8");
+        put(&root, "larp-launcher.exe", "8");
+        let zip = |name: &str, files: &[(&str, &str)]| {
+            let p = root.join(STATE).join(name);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let mut z = zip::ZipWriter::new(File::create(&p).unwrap());
+            for (rel, t) in files {
+                z.start_file(format!("LarpMoreBetter/{rel}"), zip::write::SimpleFileOptions::default()).unwrap();
+                z.write_all(t.as_bytes()).unwrap();
+            }
+            z.finish().unwrap();
+            p
+        };
+        let new = [("larp-launcher.exe", "9"), ("release-manifest.json", r#"{"version": "0.9.0", "shader_cache_epoch": "v090-1"}"#), ("tools/larp_runtime.dll", "9")];
+        let b = Build::fixed(Kind::LarpMoreBetter, root.clone());
+        let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
+        install_zip(&b, &zip("9.zip", &new), "v0.9.0", &w).unwrap();
+        assert_eq!(b.installed().as_deref(), Some("0.9.0"));
+        assert!(root.join("bin/larp.exe").is_file());
+        roll_back(&b, &w).unwrap();
+        assert_eq!((b.installed().as_deref(), fs::read_to_string(root.join("larp-launcher.exe")).unwrap().as_str()), (Some("0.8.1"), "8"));
+
+        // Back to 0.8 by installing it: 0.9's manifest goes.
+        install_zip(&b, &zip("9.zip", &new), "v0.9.0", &w).unwrap();
+        install_zip(&b, &zip("8.zip", &[("larp-launcher.exe", "8"), ("bin/version.json", r#"{"version": "0.8.1", "cache_epoch": "v080-a"}"#)]), "v0.8.1", &w).unwrap();
+        assert_eq!(b.installed().as_deref(), Some("0.8.1"));
+
+        // Alone in a folder it is a build too, and its texture packs move along to a fresh one.
+        let (alone, next) = (root.join("alone"), root.join("next"));
+        new.iter().for_each(|(rel, t)| put(&alone, rel, t));
+        put(&alone, "packs/a.txp", "pack");
+        fs::create_dir_all(&next).unwrap();
+        assert_eq!((Kind::detect(&alone), Kind::LarpMoreBetter.installed(&alone).as_deref()), (Some(Kind::LarpMoreBetter), Some("0.9.0")));
+        assert_eq!(move_caches(&alone, &next).unwrap(), 1);
+        assert!(next.join("packs/a.txp").is_file());
         let _ = fs::remove_dir_all(&root);
     }
 

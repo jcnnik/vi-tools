@@ -1,6 +1,6 @@
 [package]
 name = "vi-tools"
-version = "0.15.3"
+version = "0.15.4"
 edition = "2021"
 description = "Keeps GTA VI builds (LarpCity, Vodka, Tequila, Kelvaroq, larp-more-better, Coroq, Darner) and the Kerosene mod menu up to date, syncs saves between them, with NVIDIA profiles and LarpCity frame generation"
 license = "GPL-3.0-or-later"
@@ -25,6 +25,7 @@ webpki-roots = "0.26"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
+cc = "1"
 winresource = "0.1"
 
 [target.'cfg(windows)'.dependencies]

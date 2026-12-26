@@ -2,6 +2,7 @@
 //! SARC0000 and on), next to its own settings.ini and menu_style.ini. VI Tools copies one build's
 //! saves folder over the others' and leaves the rest of 7952987A alone. What it replaces goes to
 //! vi-tools-saves-<ms> beside the saves folder; the last KEEP of those stay, and Restore puts one back.
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -21,10 +22,28 @@ pub struct Saves {
     /// The time of the newest saved game (without one, of the newest file), None without saves.
     pub newest: Option<SystemTime>,
     pub files: usize,
+    /// How far the story is in the newest saved game, and the name the game gave it (its last mission).
+    pub story: u8,
+    pub mission: String,
     /// Player, SARC0000 and so on.
     pub containers: usize,
     /// The backups VI Tools made, newest first.
     pub backups: Vec<PathBuf>,
+    /// The time of the newest saved game, None when there is only what a game writes at its start.
+    pub played: Option<SystemTime>,
+    /// The time of the newest game the player saved, not the game itself.
+    by_hand: Option<SystemTime>,
+    /// How often the game has saved, over all saved games.
+    count: u64,
+    /// The times of all saved games.
+    times: Vec<SystemTime>,
+    synced: Option<Mark>,
+    /// How often the game has saved since the last copy.
+    pub since: u64,
+    /// Only tried out since the last copy.
+    pub test: bool,
+    /// The time of the last progress, which a short test is not.
+    pub real: Option<SystemTime>,
 }
 
 /// The build's data folder: a data folder inside it if there is one (portable), else where the game
@@ -66,31 +85,138 @@ fn darner_home(default: &Path, set: Option<std::ffi::OsString>) -> PathBuf {
     set.map(PathBuf::from).or_else(picked).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| default.to_path_buf())
 }
 
+/// What VI Tools noted beside a saves folder when it last copied saves into or out of it: the time of the
+/// newest saved game then, how often the game had saved, and the story step. All 0 after a Restore: from
+/// then on the build counts as one with progress of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mark {
+    at: SystemTime,
+    count: u64,
+    story: u8,
+}
+
+const SYNCED: &str = "vi-tools-synced.txt";
+/// The game saves by itself about once a minute. Up to this many of those, with no save by hand and no new
+/// mission, are a build tried out for a few minutes and not progress.
+const SHORT: u64 = 10;
+
+impl Mark {
+    fn of(s: &Saves) -> Option<Self> {
+        Some(Self { at: s.played?, count: s.count, story: s.story })
+    }
+
+    fn parse(t: &str) -> Option<Self> {
+        let mut n = t.split_whitespace();
+        Some(Self { at: UNIX_EPOCH + Duration::from_nanos(n.next()?.parse().ok()?), count: n.next()?.parse().ok()?, story: n.next()?.parse().ok()? })
+    }
+
+    fn write(m: Option<Self>, saves: &Path) -> std::io::Result<()> {
+        let m = m.unwrap_or(Self { at: UNIX_EPOCH, count: 0, story: 0 });
+        let ns = m.at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        fs::write(saves.with_file_name(SYNCED), format!("{ns} {} {}\r\n", m.count, m.story))
+    }
+}
+
 pub fn read(builds: &[Build]) -> Vec<Saves> {
-    builds
-        .iter()
-        .filter_map(|b| {
-            let dir = data_dir(b)?.join("7952987A").join("saves");
-            // A game writes its Player container at every start: only the saved games (SARC...) tell where the player got further.
-            let (mut newest, mut other, mut files, mut containers) = (None, None, 0, 0);
-            let mut stack = vec![dir.clone()];
-            while let Some(d) = stack.pop() {
-                for e in fs::read_dir(&d).into_iter().flatten().flatten() {
-                    let Ok(m) = e.metadata() else { continue };
-                    if m.is_dir() {
-                        containers += e.file_name().to_string_lossy().contains('~') as usize;
-                        stack.push(e.path());
-                    } else {
-                        files += 1;
-                        let game = e.path().strip_prefix(&dir).is_ok_and(|p| p.iter().any(|c| c.to_string_lossy().starts_with("SARC")));
-                        let time = if game { &mut newest } else { &mut other };
-                        *time = (*time).max(m.modified().ok());
-                    }
+    let mut v: Vec<Saves> = builds.iter().filter_map(|b| Some(scan(b, data_dir(b)?.join("7952987A").join("saves")))).collect();
+    // Without a note (VI Tools before 0.15.4 made none): the newest saves of one build that another one has too.
+    let shared = v.iter().filter(|a| a.played.is_some_and(|t| v.iter().any(|b| b.dir != a.dir && b.times.contains(&t)))).max_by_key(|a| a.played).and_then(Mark::of);
+    for s in &mut v {
+        settle(s, shared);
+    }
+    v
+}
+
+/// Tells progress from a short test, by what happened since the saves were last copied.
+fn settle(s: &mut Saves, shared: Option<Mark>) {
+    let mark = fs::read_to_string(s.dir.with_file_name(SYNCED)).map_or(shared, |t| Mark::parse(&t));
+    // Older or fewer saves than noted: a new game, or saves put there by hand.
+    s.synced = mark.filter(|m| s.played >= Some(m.at) && s.count >= m.count);
+    let (at, count) = s.synced.map_or((UNIX_EPOCH, 0), |m| (m.at, m.count));
+    s.since = s.count - count;
+    let mission = s.synced.is_some_and(|m| m.count > 0 && s.story > m.story);
+    s.test = s.played > Some(at) && (1..=SHORT).contains(&s.since) && s.by_hand <= Some(at) && !mission;
+    s.real = if s.test { Some(at).filter(|t| *t > UNIX_EPOCH) } else { s.played };
+}
+
+fn scan(b: &Build, dir: PathBuf) -> Saves {
+    // A game writes its Player container at every start: only the saved games (SARC...) tell where the player got further.
+    let (mut played, mut other, mut files, mut containers) = (None, None, 0, 0);
+    let (mut newest, mut by_hand, mut times) = (None, None, Vec::new());
+    let (mut story, mut mission) = (0, String::new());
+    // The game numbers the versions of each saved game: SARC0015~...\v2449.
+    let mut versions: HashMap<PathBuf, u64> = HashMap::new();
+    let mut stack = vec![dir.clone()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+            let Ok(m) = e.metadata() else { continue };
+            let (path, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
+            let game = path.strip_prefix(&dir).is_ok_and(|p| p.iter().any(|c| c.to_string_lossy().starts_with("SARC")));
+            if m.is_dir() {
+                containers += name.contains('~') as usize;
+                if let Some(n) = name.strip_prefix('v').and_then(|n| n.parse::<u64>().ok()).filter(|_| game) {
+                    let v = versions.entry(d.clone()).or_default();
+                    *v = n.max(*v);
+                }
+                stack.push(path);
+                continue;
+            }
+            files += 1;
+            let at = m.modified().ok();
+            let time = if game { &mut played } else { &mut other };
+            *time = (*time).max(at);
+            times.extend(at.filter(|_| game));
+            if game && name == "1" {
+                let Some(l) = fs::read(&path).ok().and_then(|l| label(&l)) else { continue };
+                if !l.auto {
+                    by_hand = by_hand.max(at);
+                }
+                if at > newest {
+                    (newest, story, mission) = (at, l.story, l.mission);
                 }
             }
-            Some(Saves { build: b.clone(), backups: backups(&dir), dir, newest: newest.or(other), files, containers })
-        })
-        .collect()
+        }
+    }
+    let count = versions.values().sum();
+    Saves { build: b.clone(), backups: backups(&dir), dir, newest: played.or(other), files, story, mission, containers, played, by_hand, count, times, synced: None, since: 0, test: false, real: None }
+}
+
+struct Label {
+    story: u8,
+    /// Saved by the game itself.
+    auto: bool,
+    mission: String,
+}
+
+/// The story step and the name in the label of a saved game (file "1" of its container).
+// shortcut: the step's place is not documented; it rose with every mission in the saves of one playthrough (2 to 139). Only for warnings.
+fn label(label: &[u8]) -> Option<Label> {
+    if label.get(..4)? != [6, 0, 0, 0] {
+        return None;
+    }
+    let text: Vec<u16> = label.get(0x24..)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|c| *c != 0).collect();
+    let name = String::from_utf16_lossy(&text);
+    // "(Autosave) Party Hard", in the game's language.
+    let auto = name.strip_prefix('(').and_then(|n| n.split_once(") ")).map(|(_, n)| n.to_string());
+    Some(Label { story: label[0x1b], auto: auto.is_some(), mission: auto.unwrap_or(name) })
+}
+
+/// Those of `to` that are further in the story than `from`: copying over them loses missions.
+pub fn further<'a>(from: &Saves, to: &'a [Saves]) -> Vec<&'a Saves> {
+    to.iter().filter(|t| t.story > from.story && from.story > 0).collect()
+}
+
+/// Those of `to` with progress that `from` does not have: copying over them loses it. A build only
+/// tried out since the last copy has none.
+pub fn own<'a>(from: &Saves, to: &'a [Saves]) -> Vec<&'a Saves> {
+    // Still at a copy that `from` had too, or had a later one of.
+    let had = |t: &Saves| t.synced.zip(from.synced).is_some_and(|(t2, f)| t.real == Some(t2.at) && f.at >= t2.at);
+    to.iter().filter(|t| t.real.is_some() && t.real != from.real && !had(t)).collect()
+}
+
+/// The place in `v` of the saves to carry over: the latest progress, and of those alike the ones without a test on top.
+pub fn latest(v: &[Saves]) -> Option<usize> {
+    (0..v.len()).filter(|&i| v[i].newest.is_some()).max_by_key(|&i| (v[i].real, !v[i].test, v[i].newest))
 }
 
 /// The backups beside a saves folder, newest first.
@@ -148,7 +274,12 @@ pub fn sync(from: &Saves, to: &[Saves], w: &Worker) -> R<String> {
             w.log(format!("{}: the saves it had are in {}", t.build.name(), b.display()));
         }
         prune(&t.dir);
+        // Read again: the source may have been played since the window last looked.
+        Mark::write(Mark::of(&scan(&t.build, t.dir.clone())), &t.dir)?;
         done.push(t.build.name());
+    }
+    if !done.is_empty() {
+        Mark::write(Mark::of(&scan(&from.build, from.dir.clone())), &from.dir)?;
     }
     let s = format!("{}'s saves copied to {}", from.build.name(), if done.is_empty() { "no build".into() } else { done.join(", ") });
     if !skipped.is_empty() {
@@ -168,6 +299,7 @@ pub fn restore(s: &Saves, backup: &Path) -> R<String> {
         }
         return Err(e.into());
     }
+    Mark::write(None, &s.dir)?;
     prune(&s.dir);
     Ok(format!("{}'s saves restored from {}", s.build.name(), backup.display()))
 }
@@ -294,11 +426,116 @@ mod tests {
         let s = read(&builds);
         assert_eq!((s[0].newest, s[1].newest), (Some(at(2000)), Some(at(1000))));
 
+        // B was saved last, but A is a mission further.
+        let text = |step: u8, name: &str| {
+            let mut v = vec![0; 296];
+            (v[0], v[0x1b]) = (6, step);
+            name.encode_utf16().enumerate().for_each(|(i, c)| v[0x24 + 2 * i..][..2].copy_from_slice(&c.to_le_bytes()));
+            v
+        };
+        for (b, t, l) in [("A", 3000, text(139, "Photo/Shoot")), ("B", 4000, text(137, "(Autosave) Party Hard"))] {
+            let p = root(b).join("saves").join(&sarc).with_file_name("1");
+            fs::write(&p, l).unwrap();
+            fs::File::options().write(true).open(&p).unwrap().set_modified(at(t)).unwrap();
+        }
+        let s = read(&builds);
+        assert!(s[1].newest > s[0].newest);
+        assert_eq!([(s[0].story, s[0].mission.as_str()), (s[1].story, s[1].mission.as_str())], [(139, "Photo/Shoot"), (137, "Party Hard")]);
+        assert_eq!(further(&s[1], &s).iter().map(|x| x.build.kind).collect::<Vec<_>>(), [Kind::LarpCity]);
+        assert!(further(&s[0], &s).is_empty() && label(b"short").is_none());
+
         for _ in 0..7 {
             sync(&s[0], &s, &w).unwrap();
         }
         assert_eq!(read(&builds)[1].backups.len(), KEEP);
         assert!(read(&builds)[0].backups.is_empty());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Reads the saves of the builds in the folder VI_TOOLS_BASE, and changes nothing.
+    #[test]
+    #[ignore]
+    fn live_read() {
+        let s = read(&crate::builds::scan(&[std::env::var("VI_TOOLS_BASE").unwrap().into()]));
+        for x in &s {
+            println!("{}: {} test={} since={} own={:?}", x.build.name(), x.mission, x.test, x.since, own(x, &s).iter().map(|o| o.build.name()).collect::<Vec<_>>());
+        }
+        println!("latest: {:?}", latest(&s).map(|i| s[i].build.name()));
+    }
+
+    /// Four builds and what a player does with them. Each step says who holds the latest progress
+    /// and whose progress a copy would lose.
+    #[test]
+    fn tells_tests_from_progress() {
+        let d = std::env::temp_dir().join(format!("vi-tools-progress-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let root = |b: usize| d.join(b.to_string()).join("data").join("7952987A");
+        let at = |t| UNIX_EPOCH + Duration::from_secs(t);
+        // Game `b` saves as version `v` of a slot at time `t`; slot 15 is the game's own.
+        let save = |b: usize, slot: u8, v: u64, t: u64, step: u8| {
+            let p = root(b).join("saves").join(format!("SARC00{slot}~f3")).join(format!("v{v}")).join("1");
+            let mut l = vec![0; 296];
+            (l[0], l[0x1b]) = (6, step);
+            (if slot == 15 { "(Autosave) X" } else { "X" }).encode_utf16().enumerate().for_each(|(i, c)| l[0x24 + 2 * i..][..2].copy_from_slice(&c.to_le_bytes()));
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, l).unwrap();
+            fs::File::options().write(true).open(&p).unwrap().set_modified(at(t)).unwrap();
+        };
+        let kinds = [Kind::LarpCity, Kind::LarpMoreBetter, Kind::LarpCity, Kind::LarpMoreBetter];
+        for b in 0..4 {
+            fs::create_dir_all(root(b)).unwrap();
+        }
+        let builds: Vec<Build> = kinds.into_iter().enumerate().map(|(i, k)| Build::fixed(k, d.join(i.to_string()))).collect();
+        let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
+        let all = || read(&builds);
+        let tests = || all().iter().map(|s| s.test).collect::<Vec<_>>();
+        let lost = |from: usize| {
+            let s = all();
+            own(&s[from], &s).iter().map(|t| s.iter().position(|x| x.dir == t.dir).unwrap()).collect::<Vec<_>>()
+        };
+
+        // Copied by an older VI Tools, so without a note. Then two builds tried out for a few minutes.
+        for b in 0..3 {
+            save(b, 13, 1023, 1000, 139);
+            save(b, 15, 2449, 990, 139);
+        }
+        save(0, 15, 2452, 5000, 139);
+        save(1, 15, 2450, 5200, 139);
+        assert_eq!((tests(), latest(&all())), (vec![true, true, false, false], Some(2)));
+        assert!(lost(0).is_empty() && lost(2).is_empty());
+        // A new game started only to try a build is no progress either, and nobody's saves are in it.
+        save(3, 15, 3, 6000, 2);
+        assert_eq!((tests()[3], latest(&all()), lost(2), lost(3)), (true, Some(2), vec![], vec![0, 1, 2]));
+
+        // One copy for all, then real play in 2 and a short test, later, in 0: 2 has the progress.
+        sync(&all()[2], &all(), &w).unwrap();
+        assert_eq!((tests(), lost(0)), (vec![false; 4], vec![]));
+        save(2, 15, 2480, 7000, 139);
+        save(0, 15, 2453, 8000, 139);
+        assert_eq!((tests(), latest(&all()), lost(2), lost(0)), (vec![true, false, false, false], Some(2), vec![], vec![2]));
+        // Real play in 1 too: each has progress the other lacks.
+        save(1, 15, 2490, 9000, 139);
+        assert_eq!((latest(&all()), lost(1), lost(2)), (Some(1), vec![2], vec![1]));
+
+        // Short, but saved by hand or with a new mission: progress.
+        sync(&all()[1], &all(), &w).unwrap();
+        assert!(lost(1).is_empty());
+        save(0, 13, 1024, 10_000, 139);
+        save(3, 15, 2491, 10_100, 140);
+        assert_eq!((tests(), lost(1)), (vec![false; 4], vec![0, 3]));
+
+        // A copy taken back: both sides are progress again, even with the older one restored.
+        sync(&all()[3], &all(), &w).unwrap();
+        let s = all();
+        restore(&s[0], &s[0].backups[0]).unwrap();
+        assert_eq!((lost(3), lost(0), latest(&all())), (vec![0], vec![1, 2, 3], Some(3)));
+
+        // Only started, never saved: not the latest, however new.
+        fs::remove_dir_all(root(1).join("saves")).unwrap();
+        let p = root(1).join("saves").join("Player~33").join("v9").join("1");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, "started now").unwrap();
+        assert_eq!((latest(&all()), all()[1].real), (Some(3), None));
         let _ = fs::remove_dir_all(&d);
     }
 }
