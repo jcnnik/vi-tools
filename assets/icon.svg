@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- VI as two icicles. Source of icon.png and icon.ico; up to 32 px they leave out the rim and draw the letters a tenth bigger. -->
+  <defs>
+    <linearGradient id="night" x1="0" y1="0" x2=".6" y2="1"><stop offset="0" stop-color="#22356b"/><stop offset=".5" stop-color="#0e1838"/><stop offset="1" stop-color="#070b16"/></linearGradient>
+    <linearGradient id="lit" x1="0" y1="0" x2=".35" y2="1"><stop offset="0" stop-color="#f2fdff"/><stop offset=".42" stop-color="#8fe9ff"/><stop offset="1" stop-color="#5aa2ff"/></linearGradient>
+    <linearGradient id="dim" x1=".4" y1="0" x2=".2" y2="1"><stop offset="0" stop-color="#b3a6ff"/><stop offset=".55" stop-color="#7480f8"/><stop offset="1" stop-color="#4468e8"/></linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#8ff0ff"/><stop offset=".45" stop-color="#3b54b0"/><stop offset="1" stop-color="#9c86ff"/></linearGradient>
+    <radialGradient id="glow" cx=".42" cy=".5" r=".55"><stop offset="0" stop-color="#4b7dff" stop-opacity=".5"/><stop offset="1" stop-color="#4b7dff" stop-opacity="0"/></radialGradient>
+  </defs>
+  <rect x="6" y="6" width="244" height="244" rx="58" fill="url(#night)"/>
+  <rect x="6" y="6" width="244" height="244" rx="58" fill="url(#glow)"/>
+  <path d="M6 150V64A58 58 0 0 1 64 6H168Z" fill="#9fd8ff" fill-opacity=".07"/>
+  <rect id="edge" x="8.5" y="8.5" width="239" height="239" rx="55.5" fill="none" stroke="url(#rim)" stroke-width="5"/>
+  <g id="letters">
+    <path d="M30 58H75L104 138V210Z" fill="url(#lit)"/>
+    <path d="M30 58H75L56 92Z" fill="#fff" fill-opacity=".55"/>
+    <path d="M178 58H133L104 138V210Z" fill="url(#dim)"/>
+    <path d="M192 58H210V210L192 177Z" fill="url(#lit)"/>
+    <path d="M228 58H210V210L228 177Z" fill="url(#dim)"/>
+  </g>
+</svg>

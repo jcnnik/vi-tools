@@ -1,0 +1,52 @@
+[package]
+name = "vi-tools"
+version = "0.18.1"
+edition = "2021"
+description = "Keeps GTA VI builds (LarpCity, Vodka, Vodka Continued, Tequila, Kelvaroq, larp-more-better, Coroq, Darner, Suspect) and the Kerosene mod menu up to date, syncs saves between them, with NVIDIA profiles and LarpCity frame generation"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/jcnnik/vi-tools"
+publish = false
+
+[dependencies]
+# Radicle names release files by their BLAKE3 hash.
+blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
+diffy = "0.4"
+eframe = "0.38"
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sevenz-rust2 = { version = "0.27", default-features = false }
+sha2 = "0.10"
+ureq = { version = "2", features = ["json"] }
+# TLS roots: Mozilla's list plus the Windows certificate store (proxies, antivirus TLS inspection).
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-native-certs = "0.8"
+webpki-roots = "0.26"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[build-dependencies]
+cc = "1"
+winresource = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+rfd = "0.18"
+windows = { version = "0.62", features = ["Win32_Graphics_Dxgi", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Security_WinTrust",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+strip = true
+opt-level = 3
+lto = "thin"
