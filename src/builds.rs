@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -1063,16 +1064,57 @@ pub fn add(builds_dir: &Path, name: &str, link: &str, w: &Worker) -> R<String> {
     install(&b, rel, w).map_err(|e| format!("{name} is in the list, but the install failed: {e}").into())
 }
 
-/// GitHub answers 403 or 429 once its 60 requests an hour without a login are used up.
-fn why(e: &str) -> String {
-    if e.contains("status code 403") || e.contains("status code 429") { "its limit of requests per hour is reached, try again later".into() } else { e.into() }
+/// GitHub answers 403 or 429 once its 60 requests an hour without a login are used up, and says when they are back.
+fn why(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(403 | 429, r) => {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let back = r.header("x-ratelimit-reset").and_then(|t| t.parse::<u64>().ok()).map_or(String::new(), |t| format!(", free again in {} min", t.saturating_sub(now) / 60 + 1));
+            format!("its limit of requests per hour is reached{back}")
+        }
+        e => e.to_string(),
+    }
 }
 
-/// The release list, newest first, from each host in turn; and the host it came from.
-pub fn fetch_releases(src: Source, w: &Worker) -> Result<(String, Vec<Release>), String> {
-    // shortcut: one page (100 on GitHub, 50 on Gitea); an installed version older than that shows as unknown.
-    let get = |url: &str| -> R<Vec<Release>> {
-        let mut v: Vec<Release> = agent().get(url).set("User-Agent", UA).set("Accept", "application/vnd.github+json").call()?.into_json()?;
+/// The tag of the newest normal release by GitHub's web page, which has no such limit: it leads to the release.
+fn newest_tag(repo: &str) -> Option<String> {
+    let r = agent().head(&format!("https://github.com/{repo}/releases/latest")).set("User-Agent", UA).call().ok()?;
+    tag_in(r.get_url())
+}
+
+fn tag_in(url: &str) -> Option<String> {
+    url.split_once("/releases/tag/").map(|(_, t)| t.to_string()).filter(|t| !t.is_empty())
+}
+
+/// Where the release lists are kept.
+fn lists() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from).join("vi-tools").join("releases")
+}
+
+/// Has the next check ask for every list again, however fresh: the player clicked for it.
+pub fn ask_again() {
+    age_lists(&lists());
+}
+
+fn age_lists(dir: &Path) {
+    let then = std::time::SystemTime::now() - FRESH;
+    for f in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if f.metadata().and_then(|m| m.modified()).is_ok_and(|t| t > then) {
+            let _ = File::options().write(true).open(f.path()).and_then(|f| f.set_modified(then));
+        }
+    }
+}
+
+/// A release list kept on disk is used without asking for this long.
+const FRESH: Duration = Duration::from_secs(5 * 60);
+/// And for this long when the host does not answer.
+const KEPT: Duration = Duration::from_secs(24 * 3600);
+
+/// The release list in `file` while it is fresh, else what `ask` gets, which is kept there. An older list, with
+/// why it is one, when `ask` fails: better than a mirror that may lag behind, or nothing.
+fn kept_list(file: &Path, ask: impl FnOnce() -> R<String>) -> R<(Vec<Release>, Option<String>)> {
+    let parse = |t: &str| -> R<Vec<Release>> {
+        let mut v: Vec<Release> = serde_json::from_str(t)?;
         v.retain(|r| !r.draft);
         if v.is_empty() {
             return Err("no releases".into());
@@ -1080,24 +1122,69 @@ pub fn fetch_releases(src: Source, w: &Worker) -> Result<(String, Vec<Release>),
         v.sort_by(|a, b| b.published_at.cmp(&a.published_at));
         Ok(v)
     };
+    let age = fs::metadata(file).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+    let kept = |max: Duration| age.filter(|a| *a < max).and_then(|_| parse(&fs::read_to_string(file).ok()?).ok());
+    if let Some(v) = kept(FRESH) {
+        return Ok((v, None));
+    }
+    match ask().and_then(|t| Ok((parse(&t)?, t))) {
+        Ok((v, t)) => {
+            // Whole or not at all: two threads may ask for the same list. Without it the next start asks again.
+            let part = file.with_extension(format!("{:?}.part", std::thread::current().id()));
+            let _ = fs::create_dir_all(file.parent().unwrap()).and_then(|_| fs::write(&part, t)).and_then(|_| fs::rename(&part, file));
+            Ok((v, None))
+        }
+        Err(e) => kept(KEPT).map(|v| (v, Some(e.to_string()))).ok_or(e),
+    }
+}
+
+/// The release list, newest first, from each host in turn; and the host it came from.
+pub fn fetch_releases(src: Source, w: &Worker) -> Result<(String, Vec<Release>), String> {
+    // shortcut: one page (100 on GitHub, 50 on Gitea); an installed version older than that shows as unknown.
+    // A list from before, of a host that does not answer now.
+    let mut before: Option<(String, Vec<Release>)> = None;
     let mut errors = Vec::new();
     for (i, (host, repo)) in src.hosts.iter().enumerate() {
         let url = if host == "github.com" { format!("https://api.github.com/repos/{repo}/releases?per_page=100") } else { format!("https://{host}/api/v1/repos/{repo}/releases?limit=50") };
-        match get(&url) {
-            Ok(mut v) => {
+        let file = lists().join(format!("{}.json", format!("{host}_{repo}").replace(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-', "_")));
+        match kept_list(&file, || {
+            let mut t = String::new();
+            agent().get(&url).set("User-Agent", UA).set("Accept", "application/vnd.github+json").call().map_err(why)?.into_reader().read_to_string(&mut t)?;
+            Ok(t)
+        }) {
+            Ok((mut v, old)) => {
                 if src == Kind::VodkaContinued.source() {
                     // Its list also has tests of its native renderer and Vodka 0.9 with less memory use, which are other packages.
                     v.retain(|r| Kind::VodkaContinued.asset(r).is_some());
+                }
+                if let Some(e) = old {
+                    let newest = if host == "github.com" { newest_tag(repo) } else { None };
+                    if !newest.as_ref().is_some_and(|t| v.iter().any(|r| r.tag_name == *t)) {
+                        w.warn(match newest {
+                            Some(t) => format!("{repo}: {t} is out, but GitHub does not give its files yet: {e}."),
+                            None => format!("{host}/{repo}: {e}. Using the release list from before."),
+                        });
+                        before = before.or(Some((host.clone(), v)));
+                        continue;
+                    }
+                }
+                // A mirror can lag behind the list from before.
+                let newer = |b: &(String, Vec<Release>)| v.first().zip(b.1.first()).is_some_and(|(v, b)| update::is_newer(&v.tag_name, &b.tag_name));
+                if let Some(b) = before.take().filter(|b| !newer(b)) {
+                    return Ok(b);
                 }
                 return Ok((host.clone(), v));
             }
             Err(e) => {
                 if let Some((next, _)) = src.hosts.get(i + 1) {
-                    w.warn(format!("{host}/{repo}: {}. Trying {next} instead.", why(&e.to_string())));
+                    w.warn(format!("{host}/{repo}: {}. Trying {next} instead.", e));
                 }
-                errors.push(format!("{host}: {}", why(&e.to_string())));
+                errors.push(format!("{host}: {}", e));
             }
         }
+    }
+    if let Some(b) = before {
+        return Ok(b);
     }
     Err(if errors.is_empty() { "no source".into() } else { errors.join("; ") })
 }
@@ -1605,6 +1692,35 @@ mod tests {
         let p = root.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, text).unwrap();
+    }
+
+    /// GitHub's limit is reached by a few starts in a row when each asks for every list.
+    #[test]
+    fn keeps_release_lists() {
+        let d = tmp("lists");
+        let file = d.join("releases").join("a.json");
+        let list = |tag: &str| Ok(format!(r#"[{{"tag_name":"{tag}","name":null,"prerelease":false,"draft":false,"published_at":null,"body":null,"assets":[]}}]"#));
+        let tag = |r: R<(Vec<Release>, Option<String>)>| r.map(|(v, old)| (v[0].tag_name.clone(), old)).map_err(|e| e.to_string());
+        let ok = |t: &str| Ok((t.to_string(), None));
+        let aged = |s: u64| File::options().write(true).open(&file).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(s)).unwrap();
+        assert_eq!(tag(kept_list(&file, || Err("403".into()))), Err("403".into()), "nothing kept yet");
+        assert_eq!(tag(kept_list(&file, || list("v1"))), ok("v1"));
+        assert_eq!(tag(kept_list(&file, || panic!("asked although the list is fresh"))), ok("v1"));
+        aged(6 * 60);
+        assert_eq!(tag(kept_list(&file, || Err("403".into()))), Ok(("v1".into(), Some("403".into()))));
+        assert_eq!(tag(kept_list(&file, || list("v2"))), ok("v2"));
+        age_lists(file.parent().unwrap());
+        assert_eq!(tag(kept_list(&file, || list("v2.1"))), ok("v2.1"), "a click asks although the list is fresh");
+        age_lists(file.parent().unwrap());
+        assert_eq!(tag(kept_list(&file, || Err("403".into()))), Ok(("v2.1".into(), Some("403".into()))), "and still has it when that fails");
+        assert_eq!(tag_in("https://github.com/a/b/releases/tag/v0.7.2").as_deref(), Some("v0.7.2"));
+        assert_eq!(tag_in("https://github.com/a/b/releases"), None);
+        aged(25 * 3600);
+        assert_eq!(tag(kept_list(&file, || Err("403".into()))), Err("403".into()), "too old");
+        fs::write(&file, "cut off").unwrap();
+        assert_eq!(tag(kept_list(&file, || list("v3"))), ok("v3"));
+        assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&d);
     }
 
     /// 3.0.0 renamed the engine package, the programs and the data folder.

@@ -1543,11 +1543,18 @@ impl App {
                 self.w.spawn("Setup", move |w| setup::install(kind, build, &dir, &game, zip.as_deref(), kerosene.as_ref(), w));
             }
             Action::CheckAll => {
+                builds::ask_again();
+                if !cfg!(debug_assertions) {
+                    self.check_self(false);
+                }
                 self.check_tools();
                 self.check_all();
                 self.check_releases();
             }
-            Action::CheckReleases => self.check_releases(),
+            Action::CheckReleases => {
+                builds::ask_again();
+                self.check_releases();
+            }
             Action::Select(t) => self.sel = Some(t),
             Action::SetGpu(g) => {
                 self.gpu = Some(g);
