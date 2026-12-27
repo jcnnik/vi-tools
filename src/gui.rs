@@ -2161,7 +2161,7 @@ impl App {
                 };
                 mods(tone, t.version.clone().unwrap_or("Not installed".into()), state, Some(button))
             }
-            None if v.b.kind == Kind::Suspect => mods(Tone::Quiet, "In its launcher".into(), "Installed on its Mods page".into(), None),
+            None if v.b.kind == Kind::Suspect => mods(Tone::Quiet, "Not available".into(), "Add mods in its launcher".into(), None),
             None => mods(Tone::Quiet, "Not available".into(), "Not for builds by link".into(), None),
         });
 
@@ -3024,7 +3024,7 @@ impl App {
                         None => "Newest version unknown.".into(),
                     };
                     if kind == Kind::Suspect {
-                        note.push_str(" For NVIDIA cards only (GTX 16, RTX 20 or newer).");
+                        note.push_str(" Its Classic engine needs an NVIDIA card (GTX 16, RTX 20 or newer).");
                     }
                     ui.add_space(15.0);
                     ui.label(RichText::new(kind.name()).font(semibold(15.0)).color(TEXT));
@@ -3121,8 +3121,8 @@ impl App {
         let newest = self.kerosene_newest();
         for (i, v) in self.builds.iter().enumerate() {
             let Some(t) = self.kerosene_at.iter().find(|t| t.build == v.b) else {
-                let why = if v.b.kind == Kind::Suspect { "Its launcher installs Kerosene, on its own Mods page" } else { "VI Tools does not know how builds added by link load mods" };
-                self.list_row(ui, &v.b, why, v.b.dir.display().to_string(), |ui| pill(ui, Tone::Quiet, if v.b.kind == Kind::Suspect { "In its launcher" } else { "Not available" }));
+                let why = if v.b.kind == Kind::Suspect { "Not installed here: add mods in its launcher, on the Mods page" } else { "VI Tools does not know how builds added by link load mods" };
+                self.list_row(ui, &v.b, why, v.b.dir.display().to_string(), |ui| pill(ui, Tone::Quiet, "Not available"));
                 continue;
             };
             let (tone, text) = self.kerosene_state(t);

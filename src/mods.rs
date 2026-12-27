@@ -50,7 +50,7 @@ pub fn targets(builds: &[Build]) -> Vec<Target> {
         .iter()
         // Kerosene knows the larps, Vodka, Vodka Continued, Tequila (both from 0.15.0 on) (by hand) Kelvaroq and Darner, not the projects added by link.
         // It does not name Coroq, which loads the same ViceHook.dll once the player turns it on in its Mods tab.
-        // Suspect has VISE, and its launcher installs a Kerosene made to go with it (Mods page).
+        // Suspect takes mods through its launcher (Mods page), and up to 2.4.0 brought a Kerosene of its own.
         .filter(|b| !matches!(b.kind, Kind::Custom | Kind::Suspect))
         .map(|b| {
             let mods = match b.kind {

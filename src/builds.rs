@@ -18,6 +18,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 use crate::install::{self, agent, Asset, Release, Rollback, UA};
 use crate::nv;
 use crate::task::{Throttle, Worker, R};
+use crate::update;
 
 /// Where installed zips and backups of a build are kept (LarpCity: install::STATE).
 pub const STATE: &str = ".vi-tools";
@@ -36,7 +37,7 @@ pub enum Kind {
     Coroq,
     /// One program, darner.exe, in a folder of its own. It writes the rest beside itself.
     Darner,
-    /// One program too, its launcher. The engine, saves and settings are in %LOCALAPPDATA%\VIctorySuspect.
+    /// One program too, its launcher. The engine, saves and settings are in its data folder (suspect_home).
     Suspect,
     /// Added by the player from a repository link.
     Custom,
@@ -177,7 +178,7 @@ impl Kind {
             Kind::LarpMoreBetter => nv::Target::new("Larp (shader heap)", &["larp.exe", "larp-znver5.exe"]),
             Kind::Coroq => nv::Target::new("Coroq", &["coroq-engine.exe"]),
             Kind::Darner => nv::Target::new("Darner (shader heap)", &["darner.exe"]),
-            Kind::Suspect => nv::Target::new("VIctory Suspect (shader heap)", &["victory-suspect.exe", "victory-suspect-znver5.exe"]),
+            Kind::Suspect => nv::Target::new("VIctory Suspect (shader heap)", &SUSPECT_ENGINES),
             Kind::Custom => nv::Target::new("", &[]),
         }
     }
@@ -327,20 +328,55 @@ impl Kind {
 
 const SUSPECT_EXE: &str = "VIctory-Suspect-Launcher.exe";
 
-/// Where Suspect keeps its engines, saves and settings.
+/// Suspect Classic's programs: from 3.0.0 on, then those of the versions before, which stay installed beside it.
+const SUSPECT_ENGINES: [&str; 4] = ["suspect-classic.exe", "suspect-classic-znver5.exe", "victory-suspect.exe", "victory-suspect-znver5.exe"];
+/// Suspect's data folder in %LOCALAPPDATA% from 3.0.0 on, and before.
+const SUSPECT_FOLDERS: [&str; 2] = ["Suspect", "VIctorySuspect"];
+
+/// Where Suspect keeps its engines, saves and settings, found as its launcher finds it (home/place.rs there).
 pub fn suspect_home() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("VIctorySuspect"))
+    let asked = ["SUSPECT_HOME", "VICTORY_SUSPECT_HOME"].iter().filter_map(std::env::var_os).map(PathBuf::from).find(|p| p.is_absolute());
+    asked.or_else(|| std::env::var_os("LOCALAPPDATA").map(|l| suspect_home_in(Path::new(&l))))
+}
+
+fn suspect_home_in(local: &Path) -> PathBuf {
+    let [new, old] = SUSPECT_FOLDERS.map(|f| local.join(f));
+    // The folder the player chose in the launcher instead.
+    if let Some(chosen) = fs::read_to_string(new.join("home.txt")).ok().map(|t| PathBuf::from(t.trim_start_matches('\u{feff}').trim())).filter(|p| p.is_absolute()) {
+        return chosen;
+    }
+    // The launcher renames the old one at its first start. Until then, or while it cannot, the old one counts.
+    let has = |d: &Path| ["versions", "data", "native"].iter().any(|p| d.join(p).is_dir());
+    let taken = new.join("launcher").join("home.lock").is_file() && has(&new);
+    if !taken && old.is_dir() && (has(&old) || !new.is_dir()) { old } else { new }
+}
+
+/// Gives the data folder the name back under which launchers before 3.0.0 look for it: they would find no saves.
+fn suspect_folder_for(version: &str, local: &Path, w: &Worker) {
+    let [new, old] = SUSPECT_FOLDERS.map(|f| local.join(f));
+    if !update::is_newer("3.0.0", version) || !new.is_dir() || old.exists() || suspect_home_in(local) != new {
+        return;
+    }
+    match fs::rename(&new, &old) {
+        Ok(()) => w.ok(format!("Suspect: its data folder is {} again, where version {version} looks for it.", old.display())),
+        Err(e) => w.warn(format!("Suspect {version} looks for its saves in {}: close its launcher and rename {} to that ({e}).", old.display(), new.display())),
+    }
 }
 
 /// The engine package of a Suspect release, beside its launcher.
 fn suspect_engine(r: &Release) -> Option<&Asset> {
-    r.assets.iter().find(|a| a.name.starts_with("VIctory-Suspect-Engine-") && a.name.ends_with(".zip"))
+    r.assets.iter().find(|a| ["Suspect-Classic-", "VIctory-Suspect-Engine-"].iter().any(|p| a.name.starts_with(p)) && a.name.ends_with(".zip") && !a.name.ends_with("-source.zip"))
 }
 
-/// Suspect's engines in `versions`, by their full paths.
-fn suspect_engines(versions: &Path) -> Vec<String> {
-    let dirs = fs::read_dir(versions).into_iter().flatten().flatten().map(|e| e.path());
-    dirs.flat_map(|d| ["victory-suspect.exe", "victory-suspect-znver5.exe"].map(|e| d.join(e))).filter(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned()).collect()
+/// Suspect's engines in its data folder, by their full paths: Classic's versions and Native.
+fn suspect_engines(home: &Path) -> Vec<String> {
+    let dirs = fs::read_dir(home.join("versions")).into_iter().flatten().flatten().map(|e| e.path());
+    let native = home.join("native");
+    dirs.flat_map(|d| SUSPECT_ENGINES.map(|e| d.join(e)))
+        .chain([native.join("suspect-native.exe"), native.join("native").join("suspect-native.exe")])
+        .filter(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
 }
 
 /// What larp-more-better's package says about itself from 0.9 on, beside the launcher.
@@ -424,6 +460,15 @@ impl Build {
     /// The programs whose NVIDIA profile matters; a custom build's go into a profile of its name.
     pub fn nv(&self) -> nv::Target {
         match &self.custom {
+            // The state shown is the first program's: the old name's while only an engine before 3.0.0 is there.
+            None if self.kind == Kind::Suspect => {
+                let mut t = self.kind.nv();
+                let there = suspect_home().map(|h| suspect_engines(&h)).unwrap_or_default();
+                if !there.is_empty() && !there.iter().any(|p| p.contains("suspect-classic")) {
+                    t.exes.rotate_left(2);
+                }
+                t
+            }
             None => self.kind.nv(),
             Some(c) => {
                 let names: Vec<&str> = c.exes.iter().filter_map(|p| p.rsplit('/').next()).collect();
@@ -459,7 +504,7 @@ impl Build {
             None => {
                 let mut v: Vec<String> = self.kind.programs().iter().map(|p| p.to_string()).collect();
                 if self.kind == Kind::Suspect {
-                    v.extend(suspect_home().map(|h| suspect_engines(&h.join("versions"))).unwrap_or_default());
+                    v.extend(suspect_home().map(|h| suspect_engines(&h)).unwrap_or_default());
                 }
                 v
             }
@@ -729,7 +774,7 @@ fn user_data(kind: Kind, others: &[Kind]) -> Vec<(&'static str, &'static str)> {
         Kind::LarpMoreBetter => vec![("LOCALAPPDATA", "larp-epoch3-frontier"), ("LOCALAPPDATA", "larp-more-better")],
         Kind::Coroq => vec![("LOCALAPPDATA", "Coroq"), ("APPDATA", "Coroq")],
         Kind::Darner => vec![("LOCALAPPDATA", "darner")],
-        Kind::Suspect => vec![("LOCALAPPDATA", "VIctorySuspect"), ("LOCALAPPDATA", "com.suspect.victory.launcher")],
+        Kind::Suspect => vec![("LOCALAPPDATA", SUSPECT_FOLDERS[0]), ("LOCALAPPDATA", SUSPECT_FOLDERS[1]), ("LOCALAPPDATA", "com.suspect.victory.launcher")],
         _ => vec![],
     };
     // larp and all its forks share this one; a build added by link may be a fork too.
@@ -1239,6 +1284,9 @@ pub fn install(b: &Build, rel: &Release, w: &Worker) -> R<String> {
     let zip_path = fetch_zip(b, rel, w)?;
     let done = install_zip(b, &zip_path, &rel.tag_name, w)?;
     let Some(zip) = engine else { return Ok(done) };
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        suspect_folder_for(&rel.tag_name, Path::new(&local), w);
+    }
     w.log("Its launcher unpacks the engine ...");
     match add_engine(b, &zip) {
         Ok(()) => {
@@ -1413,6 +1461,9 @@ pub fn roll_back(b: &Build, w: &Worker) -> R<String> {
     if matches!(b.kind, Kind::Custom | Kind::Darner) {
         fs::write(b.dir.join(STATE).join(VERSION_FILE), &r.from)?;
     }
+    if let (Kind::Suspect, Some(local)) = (b.kind, std::env::var_os("LOCALAPPDATA")) {
+        suspect_folder_for(&r.from, Path::new(&local), w);
+    }
     Ok(format!("{} rolled back from {} to {}", b.name(), r.to, r.from))
 }
 
@@ -1580,6 +1631,38 @@ mod tests {
         let p = root.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, text).unwrap();
+    }
+
+    /// 3.0.0 renamed the engine package, the programs and the data folder.
+    #[test]
+    fn follows_suspects_new_names() {
+        let a = |n: &str| Asset { name: n.into(), size: 1, browser_download_url: String::new(), digest: None };
+        let rel = |names: &[&str]| Release { tag_name: "v3.0.0".into(), name: None, prerelease: false, draft: false, unsigned: false, published_at: None, body: None, assets: names.iter().map(|n| a(n)).collect() };
+        let new = rel(&["Suspect-Native-3.0.0-source.zip", "Suspect-Native-3.0.0.exe", "Suspect-Classic-3.0.0-source.zip", "Suspect-Classic-3.0.0.zip", "Suspect-v3.0.0-source.zip", SUSPECT_EXE]);
+        assert_eq!(suspect_engine(&new).unwrap().name, "Suspect-Classic-3.0.0.zip");
+        assert_eq!(Kind::Suspect.asset(&new).unwrap().name, SUSPECT_EXE);
+        assert_eq!(suspect_engine(&rel(&["VIctory-Suspect-Engine-2.4.0.zip"])).unwrap().name, "VIctory-Suspect-Engine-2.4.0.zip");
+
+        let d = tmp("suspect-home");
+        let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
+        let (new, old) = (d.join("Suspect"), d.join("VIctorySuspect"));
+        assert_eq!(suspect_home_in(&d), new, "a new player");
+        put(&old, "data/save", "mine");
+        assert_eq!(suspect_home_in(&d), old, "not renamed yet");
+        fs::create_dir_all(new.join("launcher")).unwrap();
+        assert_eq!(suspect_home_in(&d), old, "a Suspect folder without data does not hide the saves");
+        fs::remove_dir_all(&new).unwrap();
+        fs::rename(&old, &new).unwrap();
+        put(&new, "launcher/home.lock", "");
+        assert_eq!(suspect_home_in(&d), new);
+        suspect_folder_for("v3.0.0", &d, &w);
+        assert!(new.is_dir(), "3.x keeps the new name");
+        suspect_folder_for("2.4.0", &d, &w);
+        assert_eq!(fs::read_to_string(old.join("data/save")).unwrap(), "mine");
+        assert!(!new.exists() && suspect_home_in(&d) == old);
+        put(&new, "home.txt", &d.join("Elsewhere").display().to_string());
+        assert_eq!(suspect_home_in(&d), d.join("Elsewhere"));
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -1961,10 +2044,10 @@ mod tests {
         assert_eq!(user_data(Kind::LarpCity, &[Kind::Kelvaroq]), [("LOCALAPPDATA", "larp")]);
         assert!(user_data(Kind::LarpCity, &[Kind::Custom]).is_empty());
         assert_eq!(user_data(Kind::Darner, &[]), [("LOCALAPPDATA", "darner")]);
-        assert_eq!(user_data(Kind::Suspect, &[Kind::LarpCity]).len(), 2);
+        assert_eq!(user_data(Kind::Suspect, &[Kind::LarpCity]).len(), 3);
         put(&d, "versions/v2.4.0/victory-suspect.exe", "");
         put(&d, "versions/v2.3.0.unpacking/x", "");
-        assert_eq!(suspect_engines(&d.join("versions")), [d.join("versions").join("v2.4.0").join("victory-suspect.exe").to_string_lossy()]);
+        assert_eq!(suspect_engines(&d), [d.join("versions").join("v2.4.0").join("victory-suspect.exe").to_string_lossy()]);
         assert_eq!(user_data(Kind::LarpCity, &[Kind::Coroq, Kind::Darner]), [("LOCALAPPDATA", "larp")]);
         assert!(within(Path::new("E:/b/LARP/x"), Path::new("E:\\B\\Larp")) && !within(Path::new("E:\\b\\Larp2"), Path::new("E:\\b\\Larp")));
         let _ = fs::remove_dir_all(&d);
@@ -2073,6 +2156,32 @@ mod tests {
         assert_eq!(Build::open(&t).unwrap().kind, Kind::Custom);
         assert!((Kind::Custom.protected())("settings.ini") && !(Kind::Custom.protected())("bin/x.dll"));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Live: Suspect from 2.4.0 to 3.0.0 and back, in a LOCALAPPDATA of its own (named suspect-live, or it stops).
+    #[test]
+    #[ignore]
+    fn live_suspect() {
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+        assert!(local.ends_with("suspect-live"), "not in the player's own folder");
+        let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
+        let b = Build::fixed(Kind::Suspect, local.join("Builds").join("Suspect"));
+        let (_, list) = fetch_releases(b.source(), &w).unwrap();
+        let get = |tag: &str| println!("{}", install(&b, list.iter().find(|r| r.tag_name == tag).unwrap(), &w).unwrap());
+        get("v2.4.0");
+        put(&local, "VIctorySuspect/data/save", "mine");
+        assert_eq!(b.nv().exe(), "victory-suspect.exe");
+        get("v3.0.0");
+        println!("{:?} {:?} {:?}", b.installed(), suspect_home(), suspect_engines(&suspect_home().unwrap()));
+        assert_eq!(b.nv().exe(), "suspect-classic.exe");
+        // What the launcher does at its first start.
+        fs::rename(local.join("VIctorySuspect"), local.join("Suspect")).unwrap();
+        put(&local, "Suspect/launcher/home.lock", "");
+        assert_eq!(suspect_home(), Some(local.join("Suspect")));
+        println!("{}", roll_back(&b, &w).unwrap());
+        assert_eq!(fs::read_to_string(suspect_home().unwrap().join("data/save")).unwrap(), "mine");
+        assert_eq!(suspect_home(), Some(local.join("VIctorySuspect")));
+        println!("{:?}", b.installed());
     }
 
     /// Live: a project added by its link, installed, found again by the scan.
