@@ -52,6 +52,8 @@ pub enum Event {
     Tools(Vec<(crate::builds::Kind, Vec<&'static str>)>),
     /// Kerosene's release list.
     ModReleases(Result<(String, Vec<Release>), String>),
+    /// The releases of Darner's launcher.
+    LauncherReleases(Result<Vec<Release>, String>),
     Fg(FgStatus),
     Mfg(crate::framegen::MfgStatus),
     Done(String, Result<String, String>),

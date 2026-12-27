@@ -12,6 +12,7 @@ VI Tools is a small Windows app that keeps several builds of a game in one place
 
 - **Play:** every build is a tile. Pick one and press Play.
 - **Updates:** shows when a build has a new release and installs it, one at a time or all together.
+- **Launcher:** if a build has a separate launcher, VI Tools installs it with the build and keeps it up to date, too.
 - **Roll back:** VI Tools backs up what an install replaces, so you can go back to the version before it.
 - **Saves:** shows which build has your newest progress and copies it to the others. The saves it replaces are backed up.
 - **Mods:** keeps the mod menu at the same version in every build that supports it.

@@ -551,7 +551,12 @@ impl Build {
             Kind::Darner => {
                 let game = Some(install::game_dir(&self.dir)).filter(|g| g.1).map(|g| PathBuf::from(g.0)).or_else(crate::setup::remembered);
                 let game = game.map(|g| g.join(install::GAME_EXE).display().to_string());
-                vec![("Play", exe("darner.exe", &game.as_deref().map_or(vec![], |g| vec!["run", g, "--execute"])))]
+                let args = game.as_deref().map_or(vec![], |g| vec!["run", g, "--execute"]);
+                let home = crate::saves::data_dir(self).and_then(|d| d.parent().map(Path::to_path_buf));
+                // Its console is only needed as long as it has something to ask there.
+                let asks = home.is_none_or(|h| darner_asks(&self.dir, &h));
+                let play = if asks { exe("darner.exe", &args) } else { Start::Hidden(self.dir.join("darner.exe"), strings(&args)) };
+                vec![("Play", play), ("Launcher", exe(crate::launcher::EXE, &[]))]
             }
             // --play opens the window when shaders have to be prepared first.
             Kind::Suspect => vec![("Play", exe(SUSPECT_EXE, &["--play"])), ("Launcher", exe(SUSPECT_EXE, &[]))],
@@ -574,6 +579,29 @@ impl Build {
     }
 }
 
+/// Whether Darner still asks in its console for the files of DLSS or FSR: it has neither, and nobody said no.
+fn darner_asks(dir: &Path, home: &Path) -> bool {
+    let (nvidia, amd) = (home.join("nvidia-sdk"), home.join("amd-fidelityfx"));
+    let there = [dir.join("dlss").join("nvngx_dlss.dll"), dir.join("nvngx_dlss.dll"), nvidia.join("Streamline/bin/x64/nvngx_dlss.dll"), amd.join("amd_fidelityfx_upscaler_dx12.dll")];
+    !there.iter().chain(&[nvidia.join("declined"), amd.join("declined")]).any(|f| f.is_file())
+}
+
+/// Where Darner's words of its last hidden start are.
+fn said_by(dir: &Path) -> PathBuf {
+    dir.join(STATE).join("last-start.log")
+}
+
+/// Waits for a hidden start of Darner and says why it failed, if it did.
+pub fn why_ended(mut started: std::process::Child, dir: &Path) -> Option<String> {
+    if started.wait().ok()?.success() {
+        return None;
+    }
+    let said = fs::read(said_by(dir)).unwrap_or_default();
+    let said = String::from_utf8_lossy(&said);
+    let lines: Vec<&str> = said.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("Press Enter") && !l.contains(" WARN") && !l.contains(" INFO")).collect();
+    Some(lines[lines.len().saturating_sub(3)..].join(" "))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Start {
     /// A program (or .cmd) with its arguments; console programs get a window of their own.
@@ -593,7 +621,7 @@ impl Start {
 
     /// Starts it in `dir` and does not wait.
     #[cfg(windows)]
-    pub fn run(&self, dir: &Path) -> std::io::Result<()> {
+    pub fn run(&self, dir: &Path) -> std::io::Result<std::process::Child> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut c = match self {
@@ -609,6 +637,11 @@ impl Start {
             Start::Hidden(p, args) => {
                 let mut c = std::process::Command::new(p);
                 c.args(args).creation_flags(CREATE_NO_WINDOW);
+                if p.ends_with("darner.exe") {
+                    // It would wait for a key nobody can press. What it says goes to a file, as it may outlive VI Tools.
+                    let said = File::create(said_by(dir))?;
+                    c.stdin(std::process::Stdio::null()).stderr(said.try_clone()?).stdout(said);
+                }
                 c
             }
             Start::Script(p) => {
@@ -617,11 +650,11 @@ impl Start {
                 c
             }
         };
-        c.current_dir(dir).spawn().map(drop)
+        c.current_dir(dir).spawn()
     }
 
     #[cfg(not(windows))]
-    pub fn run(&self, _: &Path) -> std::io::Result<()> {
+    pub fn run(&self, _: &Path) -> std::io::Result<std::process::Child> {
         Err(std::io::Error::other("Windows only"))
     }
 }
@@ -1684,7 +1717,17 @@ mod tests {
         fs::create_dir_all(game.parent().unwrap()).unwrap();
         fs::write(&game, "").unwrap();
         install::set_game_dir(&d, &game.parent().unwrap().display().to_string()).unwrap();
-        assert_eq!(Build::fixed(Kind::Darner, d.clone()).starts()[0].1, Start::Exe(d.join("darner.exe"), vec!["run".into(), game.display().to_string(), "--execute".into()]));
+        let args: Vec<String> = vec!["run".into(), game.display().to_string(), "--execute".into()];
+        // (Hidden or not is up to the files of DLSS on this PC.)
+        assert!([Start::Exe(d.join("darner.exe"), args.clone()), Start::Hidden(d.join("darner.exe"), args)].contains(&Build::fixed(Kind::Darner, d.clone()).starts()[0].1));
+        assert!(darner_asks(&d, &d.join("home")));
+        put(&d, "home/nvidia-sdk/Streamline/bin/x64/nvngx_dlss.dll", "");
+        assert!(!darner_asks(&d, &d.join("home")));
+        put(&d, "other/amd-fidelityfx/declined", "");
+        assert!(!darner_asks(&d, &d.join("other")));
+        assert_eq!(labels(Kind::Darner), ["Play"]);
+        fs::write(d.join("darner-launcher.exe"), "").unwrap();
+        assert_eq!(labels(Kind::Darner), ["Play", "Launcher"]);
         let _ = fs::remove_dir_all(&d);
     }
 

@@ -13,6 +13,7 @@ mod framegen;
 mod gpu;
 mod gui;
 mod install;
+mod launcher;
 mod mods;
 mod nv;
 mod saves;
