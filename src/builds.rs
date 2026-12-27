@@ -351,6 +351,17 @@ fn suspect_home_in(local: &Path) -> PathBuf {
     if !taken && old.is_dir() && (has(&old) || !new.is_dir()) { old } else { new }
 }
 
+/// Whether Suspect Native is the engine chosen in the launcher in `home`, and installed.
+fn suspect_native(home: &Path) -> bool {
+    let config = fs::read(home.join("launcher").join("config.json")).ok().and_then(|t| serde_json::from_slice::<serde_json::Value>(&t).ok()).unwrap_or_default();
+    config["engine"] == "native" && home.join("native").join("suspect-native.exe").is_file()
+}
+
+/// The data folder of the engine chosen in Suspect's launcher: Native keeps its own saves.
+pub fn suspect_data(home: &Path) -> PathBuf {
+    if suspect_native(home) { home.join("native").join("home").join("data") } else { home.join("data") }
+}
+
 /// Gives the data folder the name back under which launchers before 3.0.0 look for it: they would find no saves.
 fn suspect_folder_for(version: &str, local: &Path, w: &Worker) {
     let [new, old] = SUSPECT_FOLDERS.map(|f| local.join(f));
@@ -460,11 +471,14 @@ impl Build {
     /// The programs whose NVIDIA profile matters; a custom build's go into a profile of its name.
     pub fn nv(&self) -> nv::Target {
         match &self.custom {
-            // The state shown is the first program's: the old name's while only an engine before 3.0.0 is there.
+            // The state shown is the first program's: Native's when it is chosen, and the old name's while only an
+            // engine before 3.0.0 is there.
             None if self.kind == Kind::Suspect => {
                 let mut t = self.kind.nv();
                 let there = suspect_home().map(|h| suspect_engines(&h)).unwrap_or_default();
-                if !there.is_empty() && !there.iter().any(|p| p.contains("suspect-classic")) {
+                if suspect_home().is_some_and(|h| suspect_native(&h)) {
+                    t.exes.insert(0, "suspect-native.exe".into());
+                } else if !there.is_empty() && !there.iter().any(|p| p.contains("suspect-classic")) {
                     t.exes.rotate_left(2);
                 }
                 t
@@ -1075,13 +1089,6 @@ pub fn fetch_releases(src: Source, w: &Worker) -> Result<(String, Vec<Release>),
                     // Its list also has tests of its native renderer and Vodka 0.9 with less memory use, which are other packages.
                     v.retain(|r| Kind::VodkaContinued.asset(r).is_some());
                 }
-                if src == Kind::Darner.source() {
-                    // Radicle not reachable: nothing is marked, and an install asks it again anyway.
-                    match radicle(Kind::Darner) {
-                        Ok(list) => mark_unsigned(&mut v, &list),
-                        Err(e) => w.warn(format!("Radicle, for Darner's signatures: {e}")),
-                    }
-                }
                 return Ok((host.clone(), v));
             }
             Err(e) => {
@@ -1097,21 +1104,18 @@ pub fn fetch_releases(src: Source, w: &Worker) -> Result<(String, Vec<Release>),
 
 /// Downloads a release file from the project's own pages, checked against the SHA-256 GitHub lists
 /// for it or, on a mirror, against the release's *SHA256SUMS.txt, or for Darner against the BLAKE3 hash
-/// Radicle lists. Without any of them nothing is installed.
+/// Radicle lists, else the SHA-256 in the release's text. Without any of them nothing is installed.
 pub fn download(src: Source, r: &Release, a: &Asset, dest: &Path, w: &Worker) -> R<()> {
     if !src.owns(&a.browser_download_url) {
         return Err(format!("{} is not on {}'s release pages: not downloaded", a.browser_download_url, src.label()).into());
     }
-    // First, so that a SHA-256 on the release page cannot stand in for the maintainer's signature.
-    if src == Kind::Darner.source() {
-        let want = cids_in(&radicle(Kind::Darner)?, a);
-        if want.is_empty() {
-            return Err(format!("Radicle lists no hash for this {} yet: not installed", a.name).into());
-        }
+    // Many of Darner's releases are never listed on Radicle, or only days later.
+    let listed = if src == Kind::Darner.source() { cids_in(&radicle(Kind::Darner)?, a) } else { Vec::new() };
+    if !listed.is_empty() {
         install::fetch(&a.browser_download_url, dest, None, a.size, &a.name, w)?;
         let mut h = blake3::Hasher::new();
         std::io::copy(&mut File::open(dest)?, &mut h)?;
-        if !want.contains(&cid(h.finalize().as_bytes())) {
+        if !listed.contains(&cid(h.finalize().as_bytes())) {
             let _ = fs::remove_file(dest);
             return Err(format!("{}: its BLAKE3 hash is not the one Radicle lists: not installed", a.name).into());
         }
@@ -1121,6 +1125,7 @@ pub fn download(src: Source, r: &Release, a: &Asset, dest: &Path, w: &Worker) ->
     let sha = a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).map(str::to_string).or_else(|| {
         install::sum_for(&agent().get(&src.sums(r)?).set("User-Agent", UA).call().ok()?.into_string().ok()?, &a.name)
     });
+    let sha = sha.or_else(|| sum_in_body(r, &a.name).filter(|_| src == Kind::Darner.source()));
     let sha = sha.ok_or(format!("no SHA-256 published for {}: not installed", a.name))?;
     install::fetch(&a.browser_download_url, dest, Some(&sha), a.size, &a.name, w)
 }
@@ -1144,41 +1149,10 @@ pub fn signed_commit(kind: Kind, tag: &str, commit: &str) -> R<bool> {
     Ok(radicle(kind)?.as_array().into_iter().flatten().any(|r| r["oid"] == commit && r["tagName"].as_str().is_none_or(|t| t == tag)))
 }
 
-fn mark_unsigned(releases: &mut [Release], list: &serde_json::Value) {
-    for r in releases {
-        r.unsigned = Kind::Darner.asset(r).is_some_and(|a| cids_in(list, a).is_empty());
-    }
-}
-
 /// The SHA-256 in the text of a release, on a line that names the file: "sha256 of darner.exe: <hash>".
 fn sum_in_body(r: &Release, name: &str) -> Option<String> {
     let hash = |w: &&str| w.len() == 64 && w.bytes().all(|c| c.is_ascii_hexdigit());
     r.body.as_deref()?.lines().filter(|l| l.contains(name)).find_map(|l| l.split(|c: char| !c.is_ascii_alphanumeric()).find(hash)).map(str::to_lowercase)
-}
-
-/// Installs a release of Darner that nobody signed, after the player agreed to it: checked only against the
-/// SHA-256 in its text, which whoever controls the release page can change together with the file.
-pub fn install_unsigned(b: &Build, rel: &Release, w: &Worker) -> R<String> {
-    let a = b.asset(rel).ok_or("this release has no Windows package")?;
-    // Signed meanwhile, or a project without signatures: the full check.
-    if b.kind != Kind::Darner || !cids_in(&radicle(b.kind)?, a).is_empty() {
-        return install(b, rel, w);
-    }
-    if let Some(p) = b.running() {
-        return Err(format!("{p} is running: close it first").into());
-    }
-    if !b.source().owns(&a.browser_download_url) {
-        return Err(format!("{} is not on {}'s release pages: not downloaded", a.browser_download_url, b.source().label()).into());
-    }
-    let sha = sum_in_body(rel, &a.name).ok_or(format!("the release names no SHA-256 for {}: not installed", a.name))?;
-    let state = b.dir.join(STATE);
-    fs::create_dir_all(&state)?;
-    let exe = state.join(&a.name);
-    install::fetch(&a.browser_download_url, &exe, Some(&sha), a.size, &a.name, w)?;
-    w.warn(format!("{}: not signed. Only its SHA-256 on the release page was checked.", a.name));
-    let zip = exe.with_extension("zip");
-    wrap(&exe, &zip)?;
-    install_zip(b, &zip, &rel.tag_name, w)
 }
 
 /// The content ids Radicle lists for the file `a`: same name, same size, not withdrawn.
@@ -1637,7 +1611,7 @@ mod tests {
     #[test]
     fn follows_suspects_new_names() {
         let a = |n: &str| Asset { name: n.into(), size: 1, browser_download_url: String::new(), digest: None };
-        let rel = |names: &[&str]| Release { tag_name: "v3.0.0".into(), name: None, prerelease: false, draft: false, unsigned: false, published_at: None, body: None, assets: names.iter().map(|n| a(n)).collect() };
+        let rel = |names: &[&str]| Release { tag_name: "v3.0.0".into(), name: None, prerelease: false, draft: false, published_at: None, body: None, assets: names.iter().map(|n| a(n)).collect() };
         let new = rel(&["Suspect-Native-3.0.0-source.zip", "Suspect-Native-3.0.0.exe", "Suspect-Classic-3.0.0-source.zip", "Suspect-Classic-3.0.0.zip", "Suspect-v3.0.0-source.zip", SUSPECT_EXE]);
         assert_eq!(suspect_engine(&new).unwrap().name, "Suspect-Classic-3.0.0.zip");
         assert_eq!(Kind::Suspect.asset(&new).unwrap().name, SUSPECT_EXE);
@@ -1660,6 +1634,11 @@ mod tests {
         suspect_folder_for("2.4.0", &d, &w);
         assert_eq!(fs::read_to_string(old.join("data/save")).unwrap(), "mine");
         assert!(!new.exists() && suspect_home_in(&d) == old);
+        assert_eq!(suspect_data(&old), old.join("data"));
+        put(&old, "launcher/config.json", r#"{"engine":"native"}"#);
+        assert_eq!(suspect_data(&old), old.join("data"), "chosen, but not installed");
+        put(&old, "native/suspect-native.exe", "");
+        assert_eq!(suspect_data(&old), old.join("native/home/data"));
         put(&new, "home.txt", &d.join("Elsewhere").display().to_string());
         assert_eq!(suspect_home_in(&d), d.join("Elsewhere"));
         let _ = fs::remove_dir_all(&d);
@@ -1726,14 +1705,12 @@ mod tests {
         let a = |name: &str, url: &str| Asset { name: name.into(), size: 5, browser_download_url: url.into(), digest: None };
         assert_eq!(cids_in(&list, &a("darner.exe", "")), ["good"]);
         let sha = "8D4682890b4eab29722c6bb5cee10222394f2304fcde1ff04b975e34741ddc95";
-        let rel = |size, body: &str| Release { tag_name: "v1".into(), name: None, prerelease: false, draft: false, unsigned: false, published_at: None, body: Some(body.into()), assets: vec![Asset { size, ..a("darner.exe", "") }] };
-        let mut v = [rel(5, ""), rel(9, "")];
-        mark_unsigned(&mut v, &list);
-        assert_eq!(v.map(|r| r.unsigned), [false, true]);
+        let rel = |size, body: &str| Release { tag_name: "v1".into(), name: None, prerelease: false, draft: false, published_at: None, body: Some(body.into()), assets: vec![Asset { size, ..a("darner.exe", "") }] };
+        assert!(cids_in(&list, &rel(9, "").assets[0]).is_empty());
         assert_eq!(sum_in_body(&rel(5, &format!("New\n\nsha256 of darner.exe: {sha}")), "darner.exe"), Some(sha.to_lowercase()));
         assert_eq!(sum_in_body(&rel(5, &format!("sha256 of other.exe: {sha}\ndarner.exe: 1234")), "darner.exe"), None);
 
-        let sums = |url: &str| Kind::Coroq.source().sums(&Release { tag_name: "v1".into(), name: None, prerelease: false, draft: false, unsigned: false, published_at: None, body: None, assets: vec![a("SHA256SUMS.txt", url)] });
+        let sums = |url: &str| Kind::Coroq.source().sums(&Release { tag_name: "v1".into(), name: None, prerelease: false, draft: false, published_at: None, body: None, assets: vec![a("SHA256SUMS.txt", url)] });
         assert!(sums("https://git.gtahub.st/InternalEXE/coroq/raw/branch/downloads/v1/SHA256SUMS.txt").is_some());
         assert!(sums("https://git.gtahub.st/someone/coroq/raw/branch/downloads/v1/SHA256SUMS.txt").is_none());
         assert!(sums("https://git.gtahub.st/InternalEXE/coroq/raw/branch/someone/v1/SHA256SUMS.txt").is_none());
@@ -1790,7 +1767,7 @@ mod tests {
         z.finish().unwrap();
         let digest = format!("sha256:{}", install::sha256_file(&zip_path).unwrap());
         let asset = Asset { name: "vodka-win64.zip".into(), size: fs::metadata(&zip_path).unwrap().len(), browser_download_url: "https://github.com/skuza-oss/vodka/releases/download/v0.7.7/vodka-win64.zip".into(), digest: Some(digest) };
-        let rel = Release { tag_name: "v0.7.7".into(), name: None, prerelease: false, draft: false, unsigned: false, published_at: None, body: None, assets: vec![asset] };
+        let rel = Release { tag_name: "v0.7.7".into(), name: None, prerelease: false, draft: false, published_at: None, body: None, assets: vec![asset] };
         let b = Build::fixed(Kind::Vodka, root.clone());
         let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
         let read = |rel: &str| fs::read_to_string(root.join(rel)).ok();
@@ -1872,7 +1849,7 @@ mod tests {
         let dropin = Asset { name: "LarpMoreBetter-0.7.0-hotfix1-dropin.zip".into(), size: 1, browser_download_url: url.clone(), digest: None };
         let dropin_from = Asset { name: "LarpMoreBetter-0.7.0-hotfix1-dropin-from-0.7.0.zip".into(), ..dropin.clone() };
         let asset = Asset { name: name.into(), size: fs::metadata(&zip_path).unwrap().len(), browser_download_url: url, digest: Some(digest) };
-        let rel = Release { tag_name: "v0.7.0-hotfix1".into(), name: None, prerelease: true, draft: false, unsigned: false, published_at: None, body: None, assets: vec![dropin, dropin_from, asset] };
+        let rel = Release { tag_name: "v0.7.0-hotfix1".into(), name: None, prerelease: true, draft: false, published_at: None, body: None, assets: vec![dropin, dropin_from, asset] };
         assert_eq!(Kind::LarpMoreBetter.asset(&rel).map(|a| a.name.as_str()), Some(name));
         let b = Build::fixed(Kind::LarpMoreBetter, root.clone());
         let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
@@ -1961,7 +1938,7 @@ mod tests {
         let digest = format!("sha256:{}", install::sha256_file(&zip_path).unwrap());
         let url = format!("https://github.com/larp-more-better/larp-more-better/releases/download/v0.7.0-hotfix1/{name}");
         let asset = Asset { name: name.into(), size: fs::metadata(&zip_path).unwrap().len(), browser_download_url: url, digest: Some(digest) };
-        let rel = Release { tag_name: "v0.7.0-hotfix1".into(), name: None, prerelease: true, draft: false, unsigned: false, published_at: None, body: None, assets: vec![asset] };
+        let rel = Release { tag_name: "v0.7.0-hotfix1".into(), name: None, prerelease: true, draft: false, published_at: None, body: None, assets: vec![asset] };
         let b = Build::fixed(Kind::LarpMoreBetter, root.clone());
         let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
         let read = |rel: &str| fs::read_to_string(root.join(rel)).ok();
@@ -1992,7 +1969,7 @@ mod tests {
     #[test]
     fn picks_split_zips_and_cleans_up() {
         let part = |n: &str| Asset { name: n.into(), size: 1, browser_download_url: String::new(), digest: None };
-        let rel = Release { tag_name: "v0.6.3".into(), name: None, prerelease: false, draft: false, unsigned: false, published_at: None, body: None, assets: vec![part("larp-more-better-v0.6.3-SHA256SUMS.txt"), part("larp-more-better-v0.6.3-universal.zip.002"), part("larp-more-better-v0.6.3-universal.zip.001")] };
+        let rel = Release { tag_name: "v0.6.3".into(), name: None, prerelease: false, draft: false, published_at: None, body: None, assets: vec![part("larp-more-better-v0.6.3-SHA256SUMS.txt"), part("larp-more-better-v0.6.3-universal.zip.002"), part("larp-more-better-v0.6.3-universal.zip.001")] };
         assert_eq!(Kind::LarpMoreBetter.asset(&rel).map(|a| a.name.as_str()), Some("larp-more-better-v0.6.3-universal.zip.001"));
 
         let root = tmp("disk");
@@ -2121,7 +2098,7 @@ mod tests {
     #[test]
     fn picks_a_custom_builds_zip() {
         let r = |names: &[&str]| Release {
-            tag_name: "v1".into(), name: None, prerelease: false, draft: false, unsigned: false, published_at: None, body: None,
+            tag_name: "v1".into(), name: None, prerelease: false, draft: false, published_at: None, body: None,
             assets: names.iter().map(|n| Asset { name: n.to_string(), size: 1, browser_download_url: String::new(), digest: None }).collect(),
         };
         let pick = |names: &[&str]| custom_asset(&r(names)).map(|a| a.name.clone());

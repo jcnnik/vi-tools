@@ -192,7 +192,7 @@ pub fn install(kind: Kind, build: bool, builds_dir: &Path, game: &Path, zip: Opt
 
 /// The release Setup installs: the newest normal one, else the newest with a package.
 fn pick<'a>(b: &Build, list: &'a [Release]) -> Option<&'a Release> {
-    list.iter().find(|r| !r.prerelease && !r.unsigned && b.asset(r).is_some()).or_else(|| list.iter().find(|r| b.asset(r).is_some()))
+    list.iter().find(|r| !r.prerelease && b.asset(r).is_some()).or_else(|| list.iter().find(|r| b.asset(r).is_some()))
 }
 
 fn newest(b: &Build, build: bool, w: &Worker) -> R<String> {

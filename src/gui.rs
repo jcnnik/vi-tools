@@ -730,7 +730,7 @@ struct BuildView {
 }
 
 /// Where an installed version stands in a release list (newest first): the state to show and the
-/// release to offer, with whether that one is a pre-release or not signed: no update to announce.
+/// release to offer, with whether that one is a pre-release: no update to announce.
 fn standing<'a>(installed: Option<&str>, releases: &'a Option<Result<(String, Arc<Vec<Release>>), String>>, unreachable: &str) -> (Tone, String, Option<(&'a Release, bool)>) {
     let list = match releases {
         None => return (Tone::Quiet, "Checking".into(), None),
@@ -740,16 +740,15 @@ fn standing<'a>(installed: Option<&str>, releases: &'a Option<Result<(String, Ar
     let Some(newest) = list.first() else { return (Tone::Warn, "No releases".into(), None) };
     match installed.and_then(|i| list.iter().position(|r| builds::same_version(&r.tag_name, i))) {
         // Its program is there, or it would not be in the list.
-        None if installed.is_none() => (Tone::Warn, "Unknown version".into(), Some((newest, newest.prerelease || newest.unsigned))),
+        None if installed.is_none() => (Tone::Warn, "Unknown version".into(), Some((newest, newest.prerelease))),
         // Not in the list (a release only on the mirror, say): the version numbers decide.
-        None if installed.is_some_and(|i| update::is_newer(&newest.tag_name, i)) => (Tone::Warn, format!("{} available", newest.tag_name), Some((newest, newest.prerelease || newest.unsigned))),
+        None if installed.is_some_and(|i| update::is_newer(&newest.tag_name, i)) => (Tone::Warn, format!("{} available", newest.tag_name), Some((newest, newest.prerelease))),
         // A mirror that lags behind: going back is no update.
         None if installed.is_some_and(|i| update::is_newer(i, &newest.tag_name)) => (Tone::Quiet, "Newer than the release list".into(), None),
-        None => (Tone::Warn, "Unknown version".into(), Some((newest, newest.prerelease || newest.unsigned))),
+        None => (Tone::Warn, "Unknown version".into(), Some((newest, newest.prerelease))),
         Some(0) => (Tone::Good, "Up to date".into(), None),
-        Some(n) => match list[..n].iter().find(|r| !r.prerelease && !r.unsigned) {
+        Some(n) => match list[..n].iter().find(|r| !r.prerelease) {
             Some(s) => (Tone::Warn, format!("{} available", s.tag_name), Some((s, false))),
-            None if newest.unsigned => (Tone::Quiet, format!("{} not signed yet", newest.tag_name), Some((newest, true))),
             None => (Tone::Quiet, format!("{} test build", newest.tag_name), Some((newest, true))),
         },
     }
@@ -1650,15 +1649,12 @@ impl App {
                     let Some(Ok((_, list))) = &v.releases else { return };
                     let (b, list) = (v.b.clone(), list.clone());
                     let fresh = self.fresh && b.kind == Kind::LarpMoreBetter;
-                    let unsigned = self.unsigned(i, &tag);
-                    let build = !unsigned && self.build && self.lacking(b.kind).is_some_and(|m| m.is_empty());
+                    let build = self.build && self.lacking(b.kind).is_some_and(|m| m.is_empty());
                     self.busy = Some(format!("{} {} {tag}", if build { "Building" } else { "Installing" }, b.name()));
                     self.w.spawn(&format!("{} install", b.name()), move |w| {
                         let rel = list.iter().find(|r| r.tag_name == tag).ok_or("release not found")?;
                         if build {
                             source::install(&b, rel, w)
-                        } else if unsigned {
-                            builds::install_unsigned(&b, rel, w)
                         } else if fresh {
                             builds::install_fresh(&b, rel, w)
                         } else {
@@ -2292,9 +2288,6 @@ impl App {
             let mut head = format!("{}   {date}", r.tag_name);
             if r.prerelease {
                 head.push_str("   pre-release");
-            }
-            if r.unsigned {
-                head.push_str("   not signed");
             }
             if installed {
                 head.push_str("   installed");
@@ -3071,11 +3064,6 @@ impl App {
         }
     }
 
-    /// Whether that release of the build lacks its maintainer's signature.
-    fn unsigned(&self, i: usize, tag: &str) -> bool {
-        matches!(self.view(i).map(|v| &v.releases), Some(Some(Ok((_, l)))) if l.iter().any(|r| r.tag_name == tag && r.unsigned))
-    }
-
     /// The button that installs `offer` into the build at place `i`.
     fn offer_button(&self, ui: &mut egui::Ui, act: &mut Vec<Action>, i: usize, v: &BuildView, offer: &(Release, bool)) {
         let (r, pre) = offer;
@@ -3309,12 +3297,7 @@ impl App {
                     if older {
                         note.push_str(" This is older than the version installed now.");
                     }
-                    if self.unsigned(*i, tag) {
-                        let warning = "The maintainer has not signed this release on Radicle, or not yet. VI Tools can only compare it with the SHA-256 on its release page, and whoever controls that page can change both. A new release is often signed later: waiting is safer.";
-                        (format!("Install {} {tag} without a signature?", v.b.name()), vec![v.b.dir.display().to_string()], format!("{warning}\n\n{note}"), "Install unsigned")
-                    } else {
-                        (format!("Install {} {tag}?", v.b.name()), vec![v.b.dir.display().to_string()], note, "Install")
-                    }
+                    (format!("Install {} {tag}?", v.b.name()), vec![v.b.dir.display().to_string()], note, "Install")
                 }
                 Ask::RollBack(i) => {
                     let Some(v) = self.view(*i) else { return };
@@ -3409,15 +3392,14 @@ impl App {
             ui.add_space(4.0);
             ui.add(egui::Label::new(RichText::new(note).size(12.0).color(FAINT)).wrap());
             let mut building = false;
-            if let Ask::Install(i, tag) = ask {
+            if let Ask::Install(i, _) = ask {
                 if self.view(*i).is_some_and(|v| v.b.kind == Kind::LarpMoreBetter) {
                     let mut f = self.fresh;
                     if ui.checkbox(&mut f, "Install into a fresh folder").on_hover_text("As larp-more-better asks for a new minor version: a new folder with your saves, settings and mods copied over and the shader caches moved over. The old folder goes to \"Old installs\" beside it, and Switch back puts it back.").changed() {
                         act.push(Action::SetFresh(f));
                     }
                 }
-                // Its source would have to be signed too.
-                if let Some(lack) = self.view(*i).filter(|_| !self.unsigned(*i, tag)).and_then(|v| self.lacking(v.b.kind)) {
+                if let Some(lack) = self.view(*i).and_then(|v| self.lacking(v.b.kind)) {
                     let mut on = self.build && lack.is_empty();
                     if ui.add_enabled(lack.is_empty(), egui::Checkbox::new(&mut on, "Build it on this PC from its source")).on_hover_text(BUILD_HOVER).on_disabled_hover_text(lacks(lack)).changed() {
                         act.push(Action::SetBuild(on));
@@ -3883,7 +3865,7 @@ mod tests {
     /// git.gtahub.st listed 0.9.0 as the newest while 0.9.1 from GitHub was installed.
     #[test]
     fn never_offers_an_older_release_as_an_update() {
-        let r = |tag: &str| Release { tag_name: tag.into(), name: None, prerelease: false, draft: false, unsigned: false, published_at: None, body: None, assets: Vec::new() };
+        let r = |tag: &str| Release { tag_name: tag.into(), name: None, prerelease: false, draft: false, published_at: None, body: None, assets: Vec::new() };
         let list = Some(Ok(("mirror".to_string(), Arc::new(vec![r("v0.9.0"), r("v0.8.1")]))));
         assert!(standing(Some("0.9.1"), &list, "").2.is_none());
         assert_eq!(standing(Some("0.8.1"), &list, "").2.unwrap().0.tag_name, "v0.9.0");

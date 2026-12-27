@@ -52,7 +52,7 @@ pub fn data_dir(b: &Build) -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     match b.kind {
         Kind::Darner => local.map(|l| darner_home(&l.join("darner"), std::env::var_os("DARNER_HOME")).join("data")),
-        Kind::Suspect => crate::builds::suspect_home().map(|h| h.join("data")),
+        Kind::Suspect => crate::builds::suspect_home().map(|h| crate::builds::suspect_data(&h)),
         Kind::Kelvaroq | Kind::Coroq => local.map(|l| l.join(b.kind.name()).join("data")),
         Kind::Vodka | Kind::VodkaContinued | Kind::Tequila => {
             let appdata = std::env::var_os("APPDATA").map(PathBuf::from)?;
