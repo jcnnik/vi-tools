@@ -16,7 +16,6 @@ use crate::fgfix::{self, FgStatus, FileState, Launch};
 use crate::framegen::{self, Gen, MfgStatus};
 use crate::gpu::{self, Adapter};
 use crate::install::{self, Gpu, Host, Release};
-use crate::launcher;
 use crate::mods;
 use crate::nv::{self, Change, Gsync};
 use crate::saves::{self, Saves};
@@ -728,8 +727,6 @@ struct BuildView {
     previous: Option<(PathBuf, String)>,
     /// larp-more-better's add-ons; None for the other builds.
     dlc: Option<DlcStatus>,
-    /// The version of Darner's launcher, if it is there.
-    launcher: Option<String>,
 }
 
 /// Where an installed version stands in a release list (newest first): the state to show and the
@@ -826,8 +823,6 @@ enum Action {
     /// The kind, and whether to build it here.
     SetupInstall(Kind, bool),
     SetupKerosene(bool),
-    /// Installs or updates Darner's launcher in the build at this place.
-    Launcher(usize),
     FgApply,
     FgRevert,
     SetGen(Gen),
@@ -886,8 +881,6 @@ struct App {
     aurora: egui::TextureHandle,
     kerosene: Option<Result<(String, Arc<Vec<Release>>), String>>,
     kerosene_at: Vec<mods::Target>,
-    /// The release list of Darner's launcher.
-    launcher: Option<Result<Vec<Release>, String>>,
     saves: Vec<Saves>,
     /// G-SYNC in the driver profile of vi-tools.exe itself.
     self_gsync: Option<Gsync>,
@@ -988,7 +981,6 @@ impl App {
             aurora: cc.egui_ctx.load_texture("aurora", covers::aurora(), egui::TextureOptions::LINEAR),
             kerosene: None,
             kerosene_at: Vec::new(),
-            launcher: None,
             saves: Vec::new(),
             self_gsync: None,
             ticked: std::time::Instant::now(),
@@ -1074,7 +1066,7 @@ impl App {
         }
         self.cur = cur;
         self.root = found.iter().find(|b| b.kind == Kind::LarpCity).map(|b| b.dir.clone());
-        self.builds = found.into_iter().map(|b| BuildView { b, installed: None, releases: None, nv: None, rollback: None, running: None, disk: None, previous: None, dlc: None, launcher: None }).collect();
+        self.builds = found.into_iter().map(|b| BuildView { b, installed: None, releases: None, nv: None, rollback: None, running: None, disk: None, previous: None, dlc: None }).collect();
         self.root_input = self.bases.first().map_or(String::new(), |d| d.display().to_string());
         let found: Vec<Build> = self.builds.iter().map(|v| v.b.clone()).collect();
         self.game_files = setup::find_game(&self.bases, &found);
@@ -1135,14 +1127,11 @@ impl App {
         if v.b.kind.discontinued() {
             return (Tone::Quiet, "Discontinued, no more updates".into(), None);
         }
+        if !v.b.kind.has_releases() {
+            return (Tone::Quiet, "Updated by hand".into(), None);
+        }
         let (tone, text, offer) = standing(v.installed.as_deref(), &v.releases, "Update check failed");
         (tone, text, offer.map(|(r, pre)| (r.clone(), pre)))
-    }
-
-    /// The release of Darner's launcher that is newer than the one there; for a build without it, the newest.
-    fn launcher_offer(&self, v: &BuildView) -> Option<&Release> {
-        let r = launcher::newest(self.launcher.as_ref()?.as_ref().ok()?).filter(|_| v.b.kind == Kind::Darner)?;
-        v.launcher.as_ref().is_none_or(|v| update::is_newer(&r.tag_name, v)).then_some(r)
     }
 
     fn kerosene_newest(&self) -> Option<&Release> {
@@ -1167,7 +1156,7 @@ impl App {
     /// The builds with an older Kerosene, by their place in `builds`.
     /// Builds with an update waiting, and Kerosene where it is behind.
     fn update_count(&self) -> usize {
-        self.builds.iter().filter(|v| self.build_standing(v).0 == Tone::Warn).count() + self.kerosene_outdated().len() + self.builds.iter().filter(|v| v.launcher.is_some() && self.launcher_offer(v).is_some()).count()
+        self.builds.iter().filter(|v| self.build_standing(v).0 == Tone::Warn).count() + self.kerosene_outdated().len()
     }
 
     /// What "Update all" installs, one line each, in order: the builds with a stable update (test
@@ -1187,11 +1176,6 @@ impl App {
             let full = install::asset(&r, g, false).is_none() || (install::full_by_default(&root) && install::asset(&r, g, true).is_some());
             let installed = self.installed.clone();
             jobs.push((line, Box::new(move |w| install::install(&root, &rs, &r, g, installed.as_deref(), full, w))));
-        }
-        for v in self.builds.iter().filter(|v| v.launcher.is_some()) {
-            let Some(r) = self.launcher_offer(v).cloned() else { continue };
-            let dir = v.b.dir.clone();
-            jobs.push((format!("{} {}", launcher::NAME, r.tag_name), Box::new(move |w| launcher::install(&dir, &r, w))));
         }
         let outdated = self.kerosene_outdated();
         if let (false, Some(rel)) = (outdated.is_empty(), self.kerosene_newest().cloned()) {
@@ -1221,7 +1205,6 @@ impl App {
         for v in &mut self.builds {
             v.installed = v.b.installed();
             v.previous = builds::previous(&v.b);
-            v.launcher = (v.b.kind == Kind::Darner).then(|| launcher::version(&v.b.dir)).flatten();
             v.dlc = (v.b.kind == Kind::LarpMoreBetter).then(|| dlc::lmb_status(&v.b.dir));
             let (dir, b) = (v.b.dir.clone(), v.b.clone());
             self.w.spawn_quiet(move |w| w.send(Event::BuildDisk(dir, builds::disk(&b))));
@@ -1289,17 +1272,13 @@ impl App {
             self.releases_err = None;
             self.w.spawn_quiet(|w| w.send(Event::Releases(install::fetch_releases(w))));
         }
-        for v in self.builds.iter_mut().filter(|v| v.b.kind != Kind::LarpCity && !v.b.kind.discontinued()) {
+        for v in self.builds.iter_mut().filter(|v| v.b.kind != Kind::LarpCity && v.b.kind.has_releases()) {
             v.releases = None;
             let (dir, src) = (v.b.dir.clone(), v.b.source());
             self.w.spawn_quiet(move |w| w.send(Event::BuildReleases(dir, builds::fetch_releases(src, w))));
         }
         self.kerosene = None;
         self.w.spawn_quiet(|w| w.send(Event::ModReleases(builds::fetch_releases(mods::source(), w))));
-        self.launcher = None;
-        if self.builds.iter().any(|v| v.b.kind == Kind::Darner) {
-            self.w.spawn_quiet(|w| w.send(Event::LauncherReleases(builds::fetch_releases(launcher::source(), w).map(|(_, l)| l))));
-        }
         if self.setup || self.builds.is_empty() {
             self.check_offers();
         }
@@ -1397,12 +1376,6 @@ impl App {
                         self.log(Level::Error, format!("Could not load {}'s releases: {e}", mods::NAME));
                     }
                     self.kerosene = Some(r.map(|(host, l)| (host, Arc::new(l))));
-                }
-                Event::LauncherReleases(r) => {
-                    if let Err(e) = &r {
-                        self.log(Level::Error, format!("Could not load {}'s releases: {e}", launcher::NAME));
-                    }
-                    self.launcher = Some(r);
                 }
                 Event::Fg(s) => self.fg = Some(s),
                 Event::Mfg(m) => {
@@ -1544,11 +1517,6 @@ impl App {
             Action::Setup => {
                 self.setup = true;
                 self.check_offers();
-            }
-            Action::Launcher(i) => {
-                let Some((dir, r)) = self.view(i).and_then(|v| Some((v.b.dir.clone(), self.launcher_offer(v)?.clone()))) else { return };
-                self.busy = Some(format!("Installing {} {}", launcher::NAME, r.tag_name));
-                self.w.spawn(launcher::NAME, move |w| launcher::install(&dir, &r, w));
             }
             Action::SetupKerosene(on) => self.setup_kerosene = on,
             Action::PickGame => {
@@ -2229,20 +2197,6 @@ impl App {
         };
         stats.push(Stat { title: "Graphics", tone, value, state: if tone == Tone::Good { "Shader heap and G-SYNC".into() } else { state.into() }, button: go(set(tone), Sub::Graphics).filter(|_| self.has_nvidia()) });
 
-        if v.b.kind == Kind::Darner {
-            let offer = self.launcher_offer(v);
-            let (tone, state) = match (&v.launcher, offer) {
-                (None, _) => (Tone::Quiet, "All settings in one place".to_string()),
-                (Some(_), Some(r)) => (Tone::Warn, format!("{} available", r.tag_name)),
-                (Some(_), None) => match &self.launcher {
-                    None => (Tone::Quiet, "Checking".into()),
-                    Some(Err(_)) => (Tone::Quiet, "Update check failed".into()),
-                    Some(Ok(_)) => (Tone::Good, "Up to date".into()),
-                },
-            };
-            let button = offer.map(|_| (if v.launcher.is_some() { attention("Update") } else { secondary("Install") }, Action::Launcher(i), idle));
-            stats.push(Stat { title: launcher::NAME, tone, value: v.launcher.clone().unwrap_or("Not installed".into()), state, button });
-        }
         if v.b.kind == Kind::LarpCity {
             let (tone, state) = self.fg_state();
             let mult = self.fg.as_ref().and_then(|f| f.multiplier.as_ref()).map_or("larp's default".to_string(), |m| m.0.clone());
@@ -2311,6 +2265,10 @@ impl App {
                 rows(ui, "build_rows", &[installed]);
                 ui.add_space(4.0);
                 ui.label(RichText::new(format!("{} has been discontinued and will not receive updates. You can still play the installed version.", v.b.name())).color(MUTED));
+            } else if !v.b.kind.has_releases() {
+                rows(ui, "build_rows", &[installed]);
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("{} has no release page VI Tools can ask. Replace its files by hand to update it.", v.b.name())).color(MUTED));
             } else {
                 rows(ui, "build_rows", &[installed, ("Newest", self.newest_text(v), TEXT), ("Releases from", host, MUTED)]);
             }
@@ -2334,7 +2292,7 @@ impl App {
             }
             faint(ui, format!("Your settings, saves, cache and mods stay with every version. Replaced files go to {}\\backup.", builds::STATE));
         });
-        if v.b.kind.discontinued() {
+        if !v.b.kind.has_releases() {
             return;
         }
         ui.add_space(8.0);
@@ -3280,7 +3238,7 @@ impl App {
         }
         ui.add_space(6.0);
         details(ui, "What is copied, and where the backups go", |ui| {
-            faint(ui, "Only the saves folder is copied: each build keeps its settings.ini and menu_style.ini. The saves a build had go to vi-tools-saves-<time> beside its saves folder; VI Tools keeps the last five, and Restore puts the newest back. Builds whose game is running are skipped. A build you only tried for a few minutes shows \"Short test\" and does not count as the newest.");
+            faint(ui, "Only the saves folder is copied: each build keeps its settings.ini and menu_style.ini. The saves a build had go to vi-tools-saves-<time> beside its saves folder; VI Tools keeps the last five, and Restore puts the newest back. Builds whose game is running are skipped. CNF packs its saves differently: to and from it VI Tools repacks them. A build you only tried for a few minutes shows \"Short test\" and does not count as the newest.");
         });
     }
 

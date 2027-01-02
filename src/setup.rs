@@ -172,11 +172,6 @@ pub fn install(kind: Kind, build: bool, builds_dir: &Path, game: &Path, zip: Opt
         Ok(false) => w.log(format!("{}: its launcher keeps the settings it already has.", b.name())),
         Err(e) => notes.push(format!("choose the game folder in its launcher ({e})")),
     }
-    if kind == Kind::Darner {
-        if let Err(e) = crate::launcher::add(&b.dir, w) {
-            notes.push(format!("its launcher {} is not installed ({e})", crate::launcher::NAME));
-        }
-    }
     let into = mods::targets(std::slice::from_ref(&b));
     if let Some(rel) = kerosene.filter(|_| !into.is_empty()) {
         if let Err(e) = mods::install(rel, &into, w) {

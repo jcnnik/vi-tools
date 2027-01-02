@@ -1,5 +1,5 @@
 //! Kerosene (github.com/ACDevkit/Kerosene) in every build at once. For both larps, Vodka,
-//! Vodka Continued and Tequila the release's own install.bat puts it in place, as Kerosene's update.bat does (loader, SDL3, second
+//! Vodka Continued, Tequila and (from 0.15.7 on) CNF the release's own install.bat puts it in place, as Kerosene's update.bat does (loader, SDL3, second
 //! copies, backups). Kerosene's installer does not know Kelvaroq, which loads ViceHook.dll from
 //! %LOCALAPPDATA%\Kelvaroq\mods (Kelvaroq's Mods page), and for Darner it wants another zip with the same mods folder
 //! (%LOCALAPPDATA%\darner\mods): there the files of the zip's mods folder are
@@ -225,6 +225,8 @@ mod tests {
         assert_eq!(read(backup.join("mods/Kerosene.asi")), "old");
         let t = targets(&[Build::fixed(Kind::Vodka, d.join("Vodka"))]);
         assert_eq!((t[0].mods.clone(), t[0].version.clone()), (d.join("Vodka").join("mods"), None));
+        let t = targets(&[Build::fixed(Kind::Cnf, d.join("CNF"))]);
+        assert!(t[0].by_installer() && t[0].mods == d.join("CNF").join("mods"));
         let t = targets(&[Build::fixed(Kind::Coroq, d.join("Coroq"))]);
         assert!(t[0].mods.ends_with("Coroq/mods") && !t[0].by_installer());
         // larp-more-better: 0.9 has larp.exe beside bin, 0.8 in it.
@@ -237,15 +239,15 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// Live: the newest release through its install.bat into folders that look like Vodka's and Tequila's.
+    /// Live: the newest release through its install.bat into folders that look like Vodka's, Tequila's and CNF's.
     #[test]
     #[ignore]
     fn live_installer() {
         let d = std::env::temp_dir().join(format!("vi-tools-kerosene-live-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
-        let builds = [(Kind::Vodka, "vodka.exe"), (Kind::VodkaContinued, "vodka-continued.exe"), (Kind::Tequila, "tequila.exe")].map(|(k, exe)| {
+        let builds = [(Kind::Vodka, "vodka.exe"), (Kind::VodkaContinued, "vodka-continued.exe"), (Kind::Tequila, "tequila.exe"), (Kind::Cnf, "bin/cnf.exe")].map(|(k, exe)| {
             let dir = d.join(k.name());
-            fs::create_dir_all(&dir).unwrap();
+            fs::create_dir_all(dir.join(exe).parent().unwrap()).unwrap();
             fs::write(dir.join(exe), "").unwrap();
             Build::fixed(k, dir)
         });
@@ -257,7 +259,7 @@ mod tests {
         assert_eq!(t.len(), builds.len());
         for t in t {
             assert_eq!(t.version.as_deref(), Some(rel.tag_name.trim_start_matches('v')));
-            assert!(t.mods.join("Kerosene.asi").is_file() && t.build.dir.join("xinput1_4.dll").is_file());
+            assert!(t.mods.join("Kerosene.asi").is_file() && t.build.dir.join(if t.build.kind == Kind::Cnf { "bin" } else { "" }).join("xinput1_4.dll").is_file());
         }
         println!("{}", d.display());
     }

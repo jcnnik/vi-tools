@@ -40,6 +40,8 @@ pub enum Kind {
     Darner,
     /// One program too, its launcher. The engine, saves and settings are in its data folder (suspect_home).
     Suspect,
+    /// Put in place by hand (README.txt, launch.cmd, bin\cnf.exe), as it is published in a chat channel. Saves and settings are in %LOCALAPPDATA%\cnf.
+    Cnf,
     /// Added by the player from a repository link.
     Custom,
 }
@@ -143,6 +145,7 @@ impl Kind {
             Kind::Coroq => "Coroq",
             Kind::Darner => "Darner",
             Kind::Suspect => "Suspect",
+            Kind::Cnf => "CNF",
             Kind::Custom => "Custom",
         }
     }
@@ -150,6 +153,12 @@ impl Kind {
     /// No more releases: Vodka's repository is blocked on GitHub (DMCA, 2026-12-22) and its mirror is gone.
     pub fn discontinued(self) -> bool {
         self == Kind::Vodka
+    }
+
+    /// Whether VI Tools can ask a project for new versions. An update of CNF would also take the Skodar add-on,
+    /// whose cnf.exe fits one version only, out again.
+    pub fn has_releases(self) -> bool {
+        !self.discontinued() && self != Kind::Cnf
     }
 
     pub fn source(self) -> Source {
@@ -163,7 +172,7 @@ impl Kind {
             Kind::Coroq => Source::of(&[("git.gtahub.st", "InternalEXE/coroq")]),
             Kind::Darner => Source::of(&[("git.gtahub.st", "TrustNo1/Darner")]),
             Kind::Suspect => Source::of(&[("github.com", "DKSus17/Suspect")]),
-            Kind::Custom => Source::of(&[]),
+            Kind::Cnf | Kind::Custom => Source::of(&[]),
         }
     }
 
@@ -180,6 +189,7 @@ impl Kind {
             Kind::Coroq => nv::Target::new("Coroq", &["coroq-engine.exe"]),
             Kind::Darner => nv::Target::new("Darner (shader heap)", &["darner.exe"]),
             Kind::Suspect => nv::Target::new("VIctory Suspect (shader heap)", &SUSPECT_ENGINES),
+            Kind::Cnf => nv::Target::new("CNF (shader heap)", &["cnf.exe"]),
             Kind::Custom => nv::Target::new("", &[]),
         }
     }
@@ -209,6 +219,7 @@ impl Kind {
             Kind::Darner => &["darner.exe", "native/darner.exe"],
             // And its engines: Build::programs.
             Kind::Suspect => &[SUSPECT_EXE],
+            Kind::Cnf => &["bin/cnf.exe"],
             Kind::Custom => &[],
         }
     }
@@ -239,6 +250,8 @@ impl Kind {
         } else if dir.join(SUSPECT_EXE).is_file() && dir.join(STATE).join(VERSION_FILE).is_file() && !dir.join(install::GAME_EXE).is_file() {
             // As for Darner.
             Some(Kind::Suspect)
+        } else if dir.join("bin").join("cnf.exe").is_file() && dir.join("launch.cmd").is_file() {
+            Some(Kind::Cnf)
         } else {
             None
         }
@@ -260,6 +273,8 @@ impl Kind {
             Kind::Kelvaroq | Kind::Coroq => first_line(&dir.join("RELEASE_NOTES.md"))?.split_whitespace().last().map(str::to_string),
             // It updates itself.
             Kind::Suspect => crate::framegen::product_version(&dir.join(SUSPECT_EXE)),
+            // "Skodar build for cnf ee424ca0e9". CNF alone names its version only in its logs.
+            Kind::Cnf => first_line(&dir.join("README-SKODAR.txt"))?.split_whitespace().last().map(str::to_string),
             Kind::Darner | Kind::Custom => first_line(&dir.join(STATE).join(VERSION_FILE)).filter(|s| !s.is_empty()),
         }
     }
@@ -276,7 +291,7 @@ impl Kind {
             Kind::Suspect => name == SUSPECT_EXE && suspect_engine(r).is_some(),
             // 0.6: larp-more-better-v0.6.3-universal.zip; 0.7: LarpMoreBetter-0.7.0-hotfix1.zip (the ones with -dropin, as in LarpMoreBetter-0.8.1-dropin-from-0.8.0.zip, only patch the version before).
             Kind::LarpMoreBetter => name.ends_with("-universal.zip") || (name.starts_with("LarpMoreBetter-") && name.ends_with(".zip") && !name.contains("-dropin")),
-            Kind::LarpCity => false,
+            Kind::LarpCity | Kind::Cnf => false,
             Kind::Custom => windows_zip(name),
         };
         r.assets.iter().find(|a| wants(&a.name))
@@ -298,7 +313,7 @@ impl Kind {
             // The package is darner.exe alone; what it makes itself is made again.
             Kind::Darner => |rel| rel != "darner.exe" && !rel.starts_with("native/") && !rel.starts_with("D3D12/"),
             Kind::Suspect => |rel| rel != SUSPECT_EXE,
-            Kind::Kelvaroq | Kind::Coroq | Kind::LarpCity => |rel| rel.starts_with(".vi-tools/") || rel.starts_with(".larp-updater/"),
+            Kind::Kelvaroq | Kind::Coroq | Kind::LarpCity | Kind::Cnf => |rel| rel.starts_with(".vi-tools/") || rel.starts_with(".larp-updater/"),
             // A project VI Tools does not know: the usual folders of a player, and every settings file kept as it is.
             Kind::Custom => |rel| {
                 ["cache", "data/", "logs/", "mods/", "saves/", "screenshots/", ".vi-tools/"].iter().any(|p| rel.starts_with(p))
@@ -556,10 +571,13 @@ impl Build {
                 // Its console is only needed as long as it has something to ask there.
                 let asks = home.is_none_or(|h| darner_asks(&self.dir, &h));
                 let play = if asks { exe("darner.exe", &args) } else { Start::Hidden(self.dir.join("darner.exe"), strings(&args)) };
-                vec![("Play", play), ("Launcher", exe(crate::launcher::EXE, &[]))]
+                // Its own launcher comes up first, unless the player turned that off in it.
+                vec![("Play", play)]
             }
             // --play opens the window when shaders have to be prepared first.
             Kind::Suspect => vec![("Play", exe(SUSPECT_EXE, &["--play"])), ("Launcher", exe(SUSPECT_EXE, &[]))],
+            // Asks for the game when none is chosen, and its window says why a start failed.
+            Kind::Cnf => vec![("Play", exe("launch.cmd", &[]))],
             // launch.ps1 without -Profile takes the preset saved in the launcher.
             // 0.7 on: larp-launcher.exe --play, as its README says.
             Kind::LarpMoreBetter if !self.dir.join("bin").join("launch.ps1").is_file() => vec![("Play", exe("larp-launcher.exe", &["--play"])), ("Launcher", exe("larp-launcher.exe", &[]))],
@@ -808,7 +826,7 @@ pub fn within(p: &Path, dir: &Path) -> bool {
 
 /// Builds with a data folder of their own name: they never use larp's.
 fn apart(k: Kind) -> bool {
-    matches!(k, Kind::Kelvaroq | Kind::Coroq | Kind::Darner | Kind::Suspect)
+    matches!(k, Kind::Kelvaroq | Kind::Coroq | Kind::Darner | Kind::Suspect | Kind::Cnf)
 }
 
 /// The folders a build keeps outside its own, as (environment variable, name), without those one of `others` uses too.
@@ -823,6 +841,7 @@ fn user_data(kind: Kind, others: &[Kind]) -> Vec<(&'static str, &'static str)> {
         Kind::Coroq => vec![("LOCALAPPDATA", "Coroq"), ("APPDATA", "Coroq")],
         Kind::Darner => vec![("LOCALAPPDATA", "darner")],
         Kind::Suspect => vec![("LOCALAPPDATA", SUSPECT_FOLDERS[0]), ("LOCALAPPDATA", SUSPECT_FOLDERS[1]), ("LOCALAPPDATA", "com.suspect.victory.launcher")],
+        Kind::Cnf => vec![("LOCALAPPDATA", "cnf")],
         _ => vec![],
     };
     // larp and all its forks share this one; a build added by link may be a fork too.
@@ -1148,7 +1167,8 @@ const KEPT: Duration = Duration::from_secs(24 * 3600);
 fn kept_list(file: &Path, ask: impl FnOnce() -> R<String>) -> R<(Vec<Release>, Option<String>)> {
     let parse = |t: &str| -> R<Vec<Release>> {
         let mut v: Vec<Release> = serde_json::from_str(t)?;
-        v.retain(|r| !r.draft);
+        // A release is out some seconds before its files are: until then it is no update.
+        v.retain(|r| !r.draft && !r.assets.is_empty());
         if v.is_empty() {
             return Err("no releases".into());
         }
@@ -1726,8 +1746,6 @@ mod tests {
         put(&d, "other/amd-fidelityfx/declined", "");
         assert!(!darner_asks(&d, &d.join("other")));
         assert_eq!(labels(Kind::Darner), ["Play"]);
-        fs::write(d.join("darner-launcher.exe"), "").unwrap();
-        assert_eq!(labels(Kind::Darner), ["Play", "Launcher"]);
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -1742,7 +1760,7 @@ mod tests {
     fn keeps_release_lists() {
         let d = tmp("lists");
         let file = d.join("releases").join("a.json");
-        let list = |tag: &str| Ok(format!(r#"[{{"tag_name":"{tag}","name":null,"prerelease":false,"draft":false,"published_at":null,"body":null,"assets":[]}}]"#));
+        let list = |tag: &str| Ok(format!(r#"[{{"tag_name":"{tag}","name":null,"prerelease":false,"draft":false,"published_at":null,"body":null,"assets":[{{"name":"a.zip","size":1,"browser_download_url":""}}]}}]"#));
         let tag = |r: R<(Vec<Release>, Option<String>)>| r.map(|(v, old)| (v[0].tag_name.clone(), old)).map_err(|e| e.to_string());
         let ok = |t: &str| Ok((t.to_string(), None));
         let aged = |s: u64| File::options().write(true).open(&file).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(s)).unwrap();
@@ -1760,6 +1778,8 @@ mod tests {
         assert_eq!(tag_in("https://github.com/a/b/releases"), None);
         aged(25 * 3600);
         assert_eq!(tag(kept_list(&file, || Err("403".into()))), Err("403".into()), "too old");
+        let early = r#"[{"tag_name":"v4","name":null,"prerelease":false,"draft":false,"published_at":"2","body":null,"assets":[]},"#;
+        assert_eq!(tag(kept_list(&file, || Ok(list("v3")?.replacen('[', early, 1)))), ok("v3"), "v4 is out, but its files are not there yet");
         fs::write(&file, "cut off").unwrap();
         assert_eq!(tag(kept_list(&file, || list("v3"))), ok("v3"));
         assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
@@ -1825,6 +1845,9 @@ mod tests {
         put(&d.join("Darner"), ".vi-tools/installed.txt", "v2026.12.24.04");
         put(&d.join("Suspect"), SUSPECT_EXE, "");
         put(&d.join("Suspect"), ".vi-tools/installed.txt", "v2.4.0");
+        put(&d.join("CNF"), "launch.cmd", "");
+        put(&d.join("CNF"), "bin/cnf.exe", "");
+        put(&d.join("CNF"), "README-SKODAR.txt", "Skodar build for cnf ee424ca0e9\r\n\r\nINSTALL");
         put(&d.join("Downloads"), SUSPECT_EXE, "");
         // The game it makes, a loose one in a folder of other things, and one beside the game: no builds.
         put(&d.join("Builds").join("native"), "darner.exe", "");
@@ -1835,7 +1858,7 @@ mod tests {
         put(&d.join("other"), "bin/larp.exe", "");
         let found: Vec<(Kind, Option<String>)> = scan(&[d.clone()]).into_iter().map(|b| (b.kind, b.installed())).collect();
         let v = |s: &str| Some(s.to_string());
-        assert_eq!(found, [(Kind::LarpCity, v("v1.3.1")), (Kind::Coroq, v("1.5.1")), (Kind::Darner, v("v2026.12.24.04")), (Kind::Kelvaroq, v("0.3.1-test.46")), (Kind::LarpMoreBetter, v("v0.6.2")), (Kind::Suspect, None), (Kind::Vodka, v("0.7.7")), (Kind::VodkaContinued, None)]);
+        assert_eq!(found, [(Kind::LarpCity, v("v1.3.1")), (Kind::Cnf, v("ee424ca0e9")), (Kind::Coroq, v("1.5.1")), (Kind::Darner, v("v2026.12.24.04")), (Kind::Kelvaroq, v("0.3.1-test.46")), (Kind::LarpMoreBetter, v("v0.6.2")), (Kind::Suspect, None), (Kind::Vodka, v("0.7.7")), (Kind::VodkaContinued, None)]);
         assert!(same_version("v0.7.7", "0.7.7") && !same_version("v0.7.7", "0.7.6"));
         assert!(same_version("vodka-continued-1.1.2", "1.1.2") && !same_version("vodka-continued-1.1.2-beta.3", "1.1.2"));
         let _ = fs::remove_dir_all(&d);
@@ -2292,6 +2315,20 @@ mod tests {
         assert_eq!(Build::open(&t).unwrap().kind, Kind::Custom);
         assert!((Kind::Custom.protected())("settings.ini") && !(Kind::Custom.protected())("bin/x.dll"));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Live: the newest release into the build in the folder VI_TOOLS_DIR, as its Update button does.
+    #[test]
+    #[ignore]
+    fn live_update() {
+        let b = Build::open(Path::new(&std::env::var("VI_TOOLS_DIR").unwrap())).unwrap();
+        let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
+        ask_again();
+        let (_, list) = fetch_releases(b.source(), &w).unwrap();
+        let rel = list.iter().find(|r| !r.prerelease && b.asset(r).is_some()).unwrap();
+        assert!(!same_version(&b.installed().unwrap(), &rel.tag_name), "{} is there already", rel.tag_name);
+        println!("{} from {:?}", install(&b, rel, &w).unwrap(), b.last_install().map(|r| r.from));
+        assert!(same_version(&b.installed().unwrap(), &rel.tag_name));
     }
 
     /// Live: Suspect from 2.4.0 to 3.0.0 and back, in a LOCALAPPDATA of its own (named suspect-live, or it stops).

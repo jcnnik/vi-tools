@@ -1,8 +1,8 @@
 [package]
 name = "vi-tools"
-version = "0.19.0"
+version = "0.20.0"
 edition = "2021"
-description = "Keeps GTA VI builds (LarpCity, Vodka, Vodka Continued, Tequila, Kelvaroq, larp-more-better, Coroq, Darner, Suspect) and the Kerosene mod menu up to date, syncs saves between them, with NVIDIA profiles and LarpCity frame generation"
+description = "Keeps GTA VI builds (LarpCity, Vodka, Vodka Continued, Tequila, Kelvaroq, larp-more-better, Coroq, Darner, Suspect, CNF) and the Kerosene mod menu up to date, syncs saves between them, with NVIDIA profiles and LarpCity frame generation"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/jcnnik/vi-tools"
 publish = false

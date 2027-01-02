@@ -2,6 +2,8 @@
 //! SARC0000 and on), next to its own settings.ini and menu_style.ini. VI Tools copies one build's
 //! saves folder over the others' and leaves the rest of 7952987A alone. What it replaces goes to
 //! vi-tools-saves-<ms> beside the saves folder; the last KEEP of those stay, and Restore puts one back.
+//! CNF packs the same saved games in another way, in %LOCALAPPDATA%\cnf\GameSave: to and from it they are repacked
+//! (layout after git.gtahub.st/estherxd/cnf-save-converter).
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,7 +19,7 @@ const KEEP: usize = 5;
 #[derive(Clone, Debug)]
 pub struct Saves {
     pub build: Build,
-    /// <data>\7952987A\saves
+    /// <data>\7952987A\saves, CNF's GameSave.
     pub dir: PathBuf,
     /// The time of the newest saved game (without one, of the newest file), None without saves.
     pub newest: Option<SystemTime>,
@@ -53,6 +55,7 @@ pub fn data_dir(b: &Build) -> Option<PathBuf> {
     match b.kind {
         Kind::Darner => local.map(|l| darner_home(&l.join("darner"), std::env::var_os("DARNER_HOME")).join("data")),
         Kind::Suspect => crate::builds::suspect_home().map(|h| crate::builds::suspect_data(&h)),
+        Kind::Cnf => local.map(|l| l.join("cnf")),
         Kind::Kelvaroq | Kind::Coroq => local.map(|l| l.join(b.kind.name()).join("data")),
         Kind::Vodka | Kind::VodkaContinued | Kind::Tequila => {
             let appdata = std::env::var_os("APPDATA").map(PathBuf::from)?;
@@ -118,8 +121,13 @@ impl Mark {
     }
 }
 
+fn saves_dir(b: &Build) -> Option<PathBuf> {
+    let data = data_dir(b)?;
+    Some(if b.kind == Kind::Cnf { data.join("GameSave") } else { data.join("7952987A").join("saves") })
+}
+
 pub fn read(builds: &[Build]) -> Vec<Saves> {
-    let mut v: Vec<Saves> = builds.iter().filter_map(|b| Some(scan(b, data_dir(b)?.join("7952987A").join("saves")))).collect();
+    let mut v: Vec<Saves> = builds.iter().filter_map(|b| Some(scan(b, saves_dir(b)?))).collect();
     // Without a note (VI Tools before 0.15.4 made none): the newest saves of one build that another one has too.
     let shared = v.iter().filter(|a| a.played.is_some_and(|t| v.iter().any(|b| b.dir != a.dir && b.times.contains(&t)))).max_by_key(|a| a.played).and_then(Mark::of);
     for s in &mut v {
@@ -152,9 +160,10 @@ fn scan(b: &Build, dir: PathBuf) -> Saves {
         for e in fs::read_dir(&d).into_iter().flatten().flatten() {
             let Ok(m) = e.metadata() else { continue };
             let (path, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
-            let game = path.strip_prefix(&dir).is_ok_and(|p| p.iter().any(|c| c.to_string_lossy().starts_with("SARC")));
+            let game = path.strip_prefix(&dir).is_ok_and(|p| p.iter().any(|c| is_story(&c.to_string_lossy())));
             if m.is_dir() {
-                containers += name.contains('~') as usize;
+                // CNF's are 16 digits long, below "scid-...".
+                containers += (name.contains('~') || d.file_name().is_some_and(|p| p.to_string_lossy().starts_with("scid-"))) as usize;
                 if let Some(n) = name.strip_prefix('v').and_then(|n| n.parse::<u64>().ok()).filter(|_| game) {
                     let v = versions.entry(d.clone()).or_default();
                     *v = n.max(*v);
@@ -167,7 +176,7 @@ fn scan(b: &Build, dir: PathBuf) -> Saves {
             let time = if game { &mut played } else { &mut other };
             *time = (*time).max(at);
             times.extend(at.filter(|_| game));
-            if game && name == "1" {
+            if game && name == header(&d) {
                 let Some(l) = fs::read(&path).ok().and_then(|l| label(&l)) else { continue };
                 if !l.auto {
                     by_hand = by_hand.max(at);
@@ -264,7 +273,8 @@ pub fn sync(from: &Saves, to: &[Saves], w: &Worker) -> R<String> {
             continue;
         }
         let backup = stash(&t.dir)?;
-        if let Err(e) = copy_dir(&from.dir, &t.dir) {
+        let copied = if (from.build.kind == Kind::Cnf) == (t.build.kind == Kind::Cnf) { copy_dir(&from.dir, &t.dir) } else { repack(from, t, backup.as_deref(), w) };
+        if let Err(e) = copied {
             let _ = fs::remove_dir_all(&t.dir);
             if let Some(b) = &backup {
                 let _ = fs::rename(b, &t.dir);
@@ -324,6 +334,145 @@ fn prune(saves: &Path) {
     for old in backups(saves).into_iter().skip(KEEP) {
         let _ = fs::remove_dir_all(old);
     }
+}
+
+const HEADER: &str = "Save Game Header";
+const DATA: &str = "Save Game Data";
+
+/// The name CNF gives a container's folder, and the others put behind its name: FNV-1a, 64 bits.
+fn hash(name: &str) -> String {
+    format!("{:016x}", name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)))
+}
+
+/// Whether a container's folder holds a saved game: "SARC0015~f3ad35e1a05a7da0", in CNF only the hash.
+fn is_story(folder: &str) -> bool {
+    folder.starts_with("SARC") || (folder.len() == 16 && (0..100).any(|n| hash(&format!("SARC{n:04}")) == folder))
+}
+
+/// What a version of a container holds: its name, the one shown, and the names of its files 0, 1 and on.
+struct Manifest {
+    name: String,
+    shown: String,
+    blobs: Vec<String>,
+}
+
+impl Manifest {
+    fn read(version: &Path) -> Option<Self> {
+        fn number(m: &mut &[u8]) -> Option<usize> {
+            let (n, rest) = m.split_first_chunk::<4>()?;
+            *m = rest;
+            Some(u32::from_le_bytes(*n) as usize)
+        }
+        fn text(m: &mut &[u8]) -> Option<String> {
+            let n = number(m)?;
+            let (t, rest) = m.split_at_checked(n)?;
+            *m = rest;
+            String::from_utf8(t.to_vec()).ok()
+        }
+        let file = fs::read(version.join("manifest")).ok()?;
+        let m = &mut file.as_slice();
+        let (name, shown) = (text(m)?, text(m)?);
+        // CNF has the number of files before their names, the others in the file "blobs", which older versions of them did not write.
+        let counted = |m: &mut &[u8]| {
+            let blobs = (0..number(m)?).map(|_| text(m)).collect::<Option<Vec<_>>>()?;
+            m.is_empty().then_some(blobs)
+        };
+        let named = |m: &mut &[u8]| {
+            let mut blobs = Vec::new();
+            while !m.is_empty() {
+                blobs.push(text(m)?);
+            }
+            Some(blobs)
+        };
+        let blobs = counted(&mut { *m }).or_else(|| named(m))?;
+        let count = fs::read(version.join("blobs")).ok().map(|b| number(&mut b.as_slice()));
+        count.is_none_or(|n| n == Some(blobs.len())).then_some(Self { name, shown, blobs })
+    }
+
+    fn write(&self, version: &Path, cnf: bool) -> std::io::Result<()> {
+        let count = (self.blobs.len() as u32).to_le_bytes();
+        let text = |t: &String| [&(t.len() as u32).to_le_bytes(), t.as_bytes()].concat();
+        let mut m = [text(&self.name), text(&self.shown)].concat();
+        if cnf {
+            m.extend(count);
+        } else {
+            fs::write(version.join("blobs"), count)?;
+        }
+        m.extend(self.blobs.iter().flat_map(text));
+        fs::write(version.join("manifest"), m)
+    }
+}
+
+/// The file of a version with the label of its saved game.
+fn header(version: &Path) -> String {
+    Manifest::read(version).and_then(|m| m.blobs.iter().position(|b| b == HEADER)).unwrap_or(1).to_string()
+}
+
+/// The folder with the containers below a saves folder, <user>\<service>: the one used last, if there are more.
+fn home(saves: &Path) -> Option<PathBuf> {
+    let dirs = |d: &Path| fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect::<Vec<_>>();
+    let used = |d: &PathBuf| dirs(d).iter().chain([d]).filter_map(|p| p.metadata().ok()?.modified().ok()).max();
+    let all: Vec<PathBuf> = dirs(saves).iter().flat_map(|u| dirs(u)).collect();
+    all.into_iter().max_by_key(used)?.strip_prefix(saves).ok().map(Path::to_path_buf)
+}
+
+/// Puts the saves of `from` in the place of `to`'s, one of which is CNF, in the layout `to` reads. The player's profile goes
+/// along: without one the game takes its player for a new one and begins with its first start. `had` is where the saves of
+/// `to` are now: those of other users come back from there.
+fn repack(from: &Saves, to: &Saves, had: Option<&Path>, w: &Worker) -> R<()> {
+    let cnf = to.build.kind == Kind::Cnf;
+    let place = match had.and_then(home) {
+        Some(p) => to.dir.join(p),
+        // The user's number in it is CNF's to make.
+        None if cnf => return Err("start CNF once first, so that it makes its saves folder".into()),
+        None => to.dir.join("0009000000000001").join("00000000-0000-0000-0000-00007952987a"),
+    };
+    if let Some(h) = had {
+        copy_dir(h, &to.dir)?;
+    }
+    if place.exists() {
+        fs::remove_dir_all(&place)?;
+    }
+    let source = from.dir.join(home(&from.dir).ok_or("its saves folder is empty")?);
+    let mut games = 0;
+    for c in fs::read_dir(&source)?.flatten() {
+        let mut versions = 0;
+        for v in fs::read_dir(c.path())?.flatten() {
+            // Not a "v12.tmp" of a game that was cut off.
+            if v.file_name().to_string_lossy().strip_prefix('v').is_none_or(|n| n.parse::<u64>().is_err()) {
+                continue;
+            }
+            let Some(mut m) = Manifest::read(&v.path()).filter(|m| !m.name.is_empty() && m.name.bytes().all(|b| b.is_ascii_alphanumeric())) else {
+                w.warn(format!("{}: left out, its manifest cannot be read", v.path().display()));
+                continue;
+            };
+            let mut order: Vec<usize> = (0..m.blobs.len()).collect();
+            // CNF has the header first, the others go by name.
+            order.sort_by_key(|&i| (cnf && m.blobs[i] != HEADER, cnf && m.blobs[i] != DATA, &m.blobs[i]));
+            let folder = if cnf { hash(&m.name) } else { format!("{}~{}", m.name, hash(&m.name)) };
+            let dir = place.join(folder).join(v.file_name());
+            fs::create_dir_all(&dir)?;
+            for (n, i) in order.iter().enumerate() {
+                fs::copy(v.path().join(i.to_string()), dir.join(n.to_string()))?;
+            }
+            m.blobs = order.iter().map(|&i| m.blobs[i].clone()).collect();
+            m.write(&dir, cnf)?;
+            // The times tell how new a saved game is.
+            let at = v.path().join("manifest").metadata()?.modified()?;
+            for f in ["manifest", "blobs"].map(|f| dir.join(f)).iter().filter(|f| f.is_file()) {
+                fs::File::options().write(true).open(f)?.set_modified(at)?;
+            }
+            versions += 1;
+        }
+        if versions == 0 {
+            return Err(format!("{} has no version that can be read", c.path().display()).into());
+        }
+        games += is_story(&c.file_name().to_string_lossy()) as usize;
+    }
+    if games == 0 {
+        return Err(format!("{} has no saved game", from.build.name()).into());
+    }
+    Ok(())
 }
 
 /// fs::copy keeps each file's time, so a copy shows the same "last saved" as its source.
@@ -453,6 +602,73 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// To CNF and back: the same saved games with the same times, and the profile.
+    #[test]
+    fn repacks_for_cnf() {
+        assert_eq!(hash("SARC0015"), "f3ad35e1a05a7da0");
+        let d = std::env::temp_dir().join(format!("vi-tools-repack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let put = |p: PathBuf, b: &[u8]| {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b).unwrap();
+        };
+        let (larp, cnf) = (d.join("larp"), d.join("GameSave"));
+        let user = larp.join("0009000000000001/00000000-0000-0000-0000-00007952987a");
+        let scid = cnf.join("0009000000000002/scid-00000000-0000-0000-0000-00007952987a");
+        let mut label = vec![0; 296];
+        (label[0], label[0x1b], label[0x24]) = (6, 139, b'X');
+        let v = user.join("SARC0015~f3ad35e1a05a7da0/v2701");
+        put(v.join("0"), b"ASAV");
+        put(v.join("1"), &label);
+        Manifest { name: "SARC0015".into(), shown: "SARC0015".into(), blobs: vec![DATA.into(), HEADER.into()] }.write(&v, false).unwrap();
+        for f in ["0", "1", "manifest", "blobs"] {
+            fs::File::options().write(true).open(v.join(f)).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(5000)).unwrap();
+        }
+        // An older version, without the file "blobs".
+        let older = user.join("SARC0000~f3a9b4e1a0576c96/v2");
+        copy_dir(&v, &older).unwrap();
+        fs::remove_file(older.join("blobs")).unwrap();
+        fs::write(older.join("manifest"), String::from_utf8(fs::read(v.join("manifest")).unwrap()).unwrap().replace("SARC0015", "SARC0000")).unwrap();
+        fs::File::options().write(true).open(older.join("manifest")).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(4000)).unwrap();
+        let profile = |v: &Path, whose: &[u8], cnf| {
+            put(v.join("0"), whose);
+            put(v.join("1"), whose);
+            Manifest { name: "Player".into(), shown: "Player".into(), blobs: vec![DATA.into(), HEADER.into()] }.write(v, cnf).unwrap();
+        };
+        profile(&user.join("Player~333dc56ddffd8ea0/v203"), b"larp", false);
+        put(user.join("SARC0014~f3ad36e1a05a7f53/v3.tmp/0"), b"cut off");
+        let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
+        let at = |k, dir: &Path| scan(&Build::fixed(k, d.join("none")), dir.to_path_buf());
+
+        // CNF was never started: nothing is made up, and nothing is left behind.
+        assert!(sync(&at(Kind::LarpCity, &larp), &[at(Kind::Cnf, &cnf)], &w).is_err() && !cnf.exists());
+        profile(&scid.join("333dc56ddffd8ea0/v1"), b"cnf", true);
+        put(cnf.join("0009000000000003/scid-0/333dc56ddffd8ea0/v1/0"), b"another user");
+        fs::File::options().write(true).open(cnf.join("0009000000000003/scid-0/333dc56ddffd8ea0/v1/0")).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::create_dir_all(scid.join("used-last")).unwrap();
+        put(scid.join("f3a9b4e1a0576c96/v1/0"), b"old game");
+        // A container without one whole version stops the copy, and CNF has its saves as before.
+        assert!(sync(&at(Kind::LarpCity, &larp), &[at(Kind::Cnf, &cnf)], &w).is_err() && scid.join("f3a9b4e1a0576c96").is_dir());
+        fs::remove_dir_all(user.join("SARC0014~f3ad36e1a05a7f53")).unwrap();
+        sync(&at(Kind::LarpCity, &larp), &[at(Kind::Cnf, &cnf)], &w).unwrap();
+        let c = scid.join("f3ad35e1a05a7da0/v2701");
+        assert_eq!((fs::read(c.join("0")).unwrap(), fs::read(c.join("1")).unwrap()), (label, b"ASAV".to_vec()));
+        assert_eq!(fs::read(c.join("manifest")).unwrap(), b"\x08\0\0\0SARC0015\x08\0\0\0SARC0015\x02\0\0\0\x10\0\0\0Save Game Header\x0e\0\0\0Save Game Data");
+        assert!(!c.join("blobs").exists() && !scid.join("f3a9b4e1a0576c96/v1").exists() && scid.join("f3a9b4e1a0576c96/v2/manifest").is_file());
+        assert!(!scid.join("333dc56ddffd8ea0/v1").exists() && fs::read(scid.join("333dc56ddffd8ea0/v203/0")).unwrap() == b"larp");
+        assert_eq!(fs::read(cnf.join("0009000000000003/scid-0/333dc56ddffd8ea0/v1/0")).unwrap(), b"another user");
+        let (a, b) = (at(Kind::LarpCity, &larp), at(Kind::Cnf, &cnf));
+        assert_eq!((a.played, a.count, a.story, &a.mission, a.containers), (b.played, b.count, b.story, &b.mission, b.containers - 1), "one is the other user's");
+        assert_eq!((b.story, b.played), (139, Some(UNIX_EPOCH + Duration::from_secs(5000))));
+
+        let before = ["0", "1", "manifest", "blobs"].map(|f| fs::read(v.join(f)).unwrap());
+        sync(&b, &[a], &w).unwrap();
+        assert_eq!(["0", "1", "manifest", "blobs"].map(|f| fs::read(v.join(f)).unwrap()), before);
+        assert_eq!(fs::read(user.join("Player~333dc56ddffd8ea0/v203/0")).unwrap(), b"larp");
+        let _ = fs::remove_dir_all(&d);
+    }
+
     /// Reads the saves of the builds in the folder VI_TOOLS_BASE, and changes nothing.
     #[test]
     #[ignore]
@@ -462,6 +678,18 @@ mod tests {
             println!("{}: {} test={} since={} own={:?}", x.build.name(), x.mission, x.test, x.since, own(x, &s).iter().map(|o| o.build.name()).collect::<Vec<_>>());
         }
         println!("latest: {:?}", latest(&s).map(|i| s[i].build.name()));
+    }
+
+    /// Copies the latest progress of the builds in the folder VI_TOOLS_BASE to CNF, as the Saves page does, and to no other build.
+    #[test]
+    #[ignore]
+    fn live_to_cnf() {
+        let s = read(&crate::builds::scan(&[std::env::var("VI_TOOLS_BASE").unwrap().into()]));
+        let from = &s[latest(&s).unwrap()];
+        let cnf: Vec<Saves> = s.iter().filter(|x| x.build.kind == Kind::Cnf).cloned().collect();
+        assert!(own(from, &cnf).is_empty() && from.build.kind != Kind::Cnf, "CNF has progress of its own");
+        let w = Worker::new(std::sync::mpsc::channel().0, eframe::egui::Context::default());
+        println!("{}", sync(from, &cnf, &w).unwrap());
     }
 
     /// Four builds and what a player does with them. Each step says who holds the latest progress
